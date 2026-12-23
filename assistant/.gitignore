@@ -1,0 +1,8 @@
+node_modules/
+# keys, chats and business details: never online
+data/
+knowledge/
+*.db
+*.db-*
+assistant copy*.json
+.env

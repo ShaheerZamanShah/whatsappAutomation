@@ -1,0 +1,70 @@
+WHATSAPP ASSISTANT
+
+Start: double-click "Start assistant". A black window opens, then the control page opens in your browser.
+Stop: close the black window. While it is closed, nobody gets an automatic reply.
+
+
+THE THREE PAGES
+
+Properties   Everything you have to sell or rent. Add one by hand, or upload a list (Excel, Word, PDF, photo, or pasted text)
+             and check what was read before it is saved. Zara answers customers from this page.
+Chats        Every conversation. "Needs you" at the top is what is waiting for you. You can write from here or from your phone.
+Zara         How she talks, what she may share, when she passes a chat to you, her working hours, and the connections.
+             Try any change in the test chat beside it.
+
+
+HOW IT BEHAVES
+
+- Zara answers only from your Properties page and your business pages. If something isn't there, she says the team will check, and tells you what to check.
+- When you reply to someone yourself, she goes quiet in that chat for 2 hours. Other chats carry on.
+- "Let Zara answer" gives a chat back to her. If the customer's last message has no answer yet, she answers it straight away.
+- When your 2 hours are over and the customer is still waiting, she answers.
+- When you switch her on for everyone, you first see who is still waiting, and choose whether she answers them.
+- If the computer was off, she answers messages up to 12 hours old. Older ones are marked for you.
+- She sends nothing to messages that look private, and tells you on the Chats page.
+- Private notes on a property (such as the owner's name and number) are never given to her.
+Most of this can be changed on the Zara page.
+
+
+KEEP IN MIND
+
+- The computer must stay on, awake and online.
+- WhatsApp allows replies for 24 hours after a customer's last message. After that, only you can write, from your phone.
+- Groq's free plan allows about 2 replies a minute and 100 a day. When several people write at once, some wait a little longer.
+- Open the WhatsApp Business app on your phone at least once every 13 days, or WhatsApp disconnects the number.
+- Reply from your phone or from the Chats page, not from WhatsApp for Windows. Messages sent there may not reach the assistant.
+- Group chats are never answered.
+- Customer messages pass through Kapso (the WhatsApp connection) and the AI you chose (Groq or Claude).
+
+
+PUT IT ONLINE (so it works with this computer off)
+
+It needs a host that keeps one program running and keeps its files. Railway does both. Vercel does not.
+ 1. The code is on GitHub, in the folder "assistant". The folders data and knowledge are left out by the .gitignore file. Never upload them.
+ 2. railway.com: New Project, Empty project. Add an Empty Service.
+ 3. Open the service, Settings, Service Source: Connect Repo, and pick the repository.
+ 4. Same page, Root Directory: /assistant
+ 5. Variables, New Variable: PAGE_PASSWORD. This is the password for the control page: 10 characters or more, used nowhere else.
+ 6. Right-click the empty space beside the service, create a volume, connect it to the service, mount path: /data
+    Without the volume, everything is lost at the next update.
+ 7. Press Deploy and wait until it is running. Then Settings, Networking, Generate Domain. That address is your control page.
+ 8. On this computer: Zara, Connections, "Save a copy". Then switch Zara to Off and close the black window.
+ 9. On the new address: sign in, Zara, Connections, "Load a copy". Then paste your Groq key and your Kapso key there.
+10. Try the test chat, then switch her on.
+
+- Run only one copy at a time. Two copies would both answer the same customer. The page warns you if that happens.
+- Chats from before stay on this computer. Kapso's recent messages load again by themselves.
+- To change the password, change PAGE_PASSWORD. Everyone is signed out.
+- Save a copy now and then. It does not include keys or chats.
+
+
+WHERE THINGS ARE
+
+- data        your keys, settings, properties and chats. Never share this folder or put it on GitHub.
+- knowledge   your business pages, as plain text files
+- test        automatic checks. Run them with: npm test
+
+
+TO DISCONNECT YOUR NUMBER
+
+On your phone, in WhatsApp Business: Settings, Account, Business Platform, Disconnect. The app keeps working as normal.
