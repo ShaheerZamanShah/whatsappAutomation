@@ -41,7 +41,7 @@ test('what the AI is given: earlier wishes stay, newer ones win, and a property 
 
 test('the reply uses your property list, and shows which ones it was about', async t => {
   const x = await setup(t, { homes: true, answer: () => ({ reply: 'NQ-117 is Rs 3.65 crore.', refs: ['NQ-117', 'NQ-999'], questions: ['price', 'place'] }) });
-  x.kapso.customer(A, '10 marla house in Bahria Town?'); await until(() => x.kapso.sent.length);
+  x.kapso.customer(A, '10 marla house in Bahria Town?'); await until(() => x.store.history(A).at(-1)?.who === 'assistant');
   assert.match(x.prompt(), /NQ-117[^\n]*Bahria Town[^\n]*3\.65 crore/); assert.deepEqual(JSON.parse(x.store.history(A).at(-1).meta).refs, ['NQ-117']);
 });
 test('a wrong price is never sent: it looks again, and if it is still wrong the customer gets a holding reply and you are told', async t => {

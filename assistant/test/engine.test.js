@@ -289,7 +289,7 @@ test('Groq: a busy minute that lasts: it keeps waiting and still replies once', 
 
 test('Groq: daily limit used up or a bad key: nothing wrong is sent and you are told why', async t => {
   const x = await setup(t, { ...GROQ, answer: () => ({ status: 429, message: 'Rate limit reached on tokens per day (TPD). Please try again in 2h10m4.5s.' }) });
-  x.kapso.customer(A, 'Hi'); await until(() => x.store.chat(A)?.needs); assert.match(x.engine.problems.ai.text, /used up.*about 2 hours/); assert.equal(x.claude.calls.length, 1);
+  x.kapso.customer(A, 'Hi'); await until(() => x.store.chat(A)?.needs); assert.match(x.engine.problems.ai.text, /used up.*about 2 hours/); assert.deepEqual(x.claude.calls.map(c => c.model), ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']);
   x.claude.answer = () => ({ status: 401, message: 'Invalid API Key' }); x.kapso.customer(B, 'Hi'); await until(() => x.store.chat(B)?.needs); assert.match(x.engine.problems.ai.text, /did not accept the key/);
   x.claude.answer = () => ({ status: 413, message: 'Request too large' }); x.kapso.customer(C, 'Hi'); await until(() => x.store.chat(C)?.needs); assert.match(x.engine.problems.ai.text, /too long/); assert.equal(x.kapso.sent.length, 0);
 });
@@ -302,4 +302,64 @@ test('Groq: a broken or cut-off answer is asked for again, never sent', async t 
 test('phone numbers are understood however they are typed', () => {
   for (const n of ['0300 1112233', '+92 300 1112233', '0092-300-1112233', '923001112233']) assert.equal(phone(n), A);
   assert.equal(phone('+971 50 123 4567'), '971501234567');
+});
+
+/* ---------- asking first, or answering straight away ---------- */
+const BIG = { homes: true, settings: { model: 'openai/gpt-oss-120b' } }, ASKS = 'We have houses, flats and plots in DHA. Which are you looking for, and is it to buy or to rent?';
+const step = async (list, chat, settings = {}) => {
+  const { pick } = await import('../lib/retrieve.js'); let ts = Date.now() - 36e5;
+  const all = chat.map((x, i) => ({ id: 'm' + i, ts: ts += 6e4, type: 'text', who: x[0] === '@' ? 'assistant' : 'customer', text: x.replace(/^@/, ''), meta: x[0] === '@' ? '{}' : null }));
+  return pick(list, { messages: all, waiting: [all.at(-1)], settings: { perReply: 3, vague: 'ask', ...settings } });
+};
+
+test('a vague request gets one question first, a clear one is answered, and "show me all" gets a mix', async t => {
+  const { properties } = await setup(t, BIG), list = [...properties.all(), ...properties.all().map(p => ({ ...p, id: p.id + 900, ref: 'ZZ-' + p.id }))];      // enough homes for a choice
+  for (const [want, ...chat] of [
+    ['ask', 'Hi', '@How can we help you?', 'I want to see some properties in DHA'], ['ask', 'mujhe property chahiye'], ['ask', 'مجھے ڈی ایچ اے میں پراپرٹی چاہیے'],
+    ['enough', '5 marla house in Johar Town'], ['enough', 'flat for rent in Gulberg'], ['enough', 'properties in DHA', '@' + ASKS, 'house to buy'],
+    ['mix', 'properties in DHA', '@' + ASKS, 'show me all'], ['mix', 'properties in DHA', '@' + ASKS, 'sab dikha do'], ['mix', 'properties in DHA', '@' + ASKS, 'not sure, what do you have?'], ['mix', 'show me all your properties']
+  ]) assert.equal((await step(list, chat)).step, want, chat.at(-1));
+  const ask = await step(list, ['I want to see some properties in DHA']); assert.equal(ask.shown.length, 0); assert.match(ask.text, /ask first\. Not said yet: which kind/);
+  const mix = await step(list, ['properties in DHA', '@' + ASKS, 'show me all']); assert.ok(new Set(mix.shown.map(p => p.type)).size > 1); assert.ok(mix.shown.every(p => /DHA/.test(p.area + ' ' + p.block))); assert.equal((await step(list, ['show me all your properties'])).shown[0].type, 'house');
+  assert.equal((await step(list, ['I want to see some properties in DHA'], { vague: 'show' })).step, 'mix');
+});
+
+test('something that is not written about a property is never said as a yes or a no', async t => {
+  const { sayUnknown } = await import('../lib/ai.js'), { properties } = await setup(t, BIG), all = properties.all(), bare = { ...all[0], ref: 'NQ-900', features: [], landmarks: '', notes: '' }, park = { ...bare, ref: 'NQ-901', features: ['park'] };
+  const fix = (reply, refs = ['NQ-900'], language = 'English') => sayUnknown({ reply, refs, language, action: 'answer', team: '' }, { system: '<business>\nOffice\n</business>', user: '', shown: [bare, park], all: [...all, bare, park], settings: {} });
+  const yes = fix('It has 5 beds. Yes, it has a park right next to it. Do you want to see it?'); assert.equal(yes.reply, 'It has 5 beds. We have no note about a park nearby for this one, so our team will check and tell you. Do you want to see it?'); assert.equal(yes.team, 'a park nearby');
+  assert.equal(fix('NQ-900 does not have gas. There is no record of parks. Our team will check the parks.').reply, 'We have no note about gas for this one. There is no record of parks. Our team will check the parks.');
+  assert.equal(fix('It doesn’t have gas and there’s no park listed nearby – it’s close to the ring road.').reply, 'We have no note about a park nearby or gas for this one, so our team will check and tell you.'); assert.equal(fix('It does not have any parks listed.').reply, 'It does not have any parks listed.');
+  assert.match(fix('Is ghar mein gas nahi hai.', ['NQ-900'], 'Roman Urdu').reply, /gas ki detail hamare paas likhi nahi hai, hamari team/); assert.match(fix('اس گھر میں گیس نہیں ہے۔', ['NQ-900'], 'Urdu script').reply, /گیس کی تفصیل/);
+  assert.equal(fix('NQ-900: 10 marla house, Rs 5 crore, 4 bed, near the main mosque.', ['NQ-900', 'NQ-901']).reply, 'NQ-900: 10 marla house, Rs 5 crore, 4 bed.');
+  for (const [fine, refs] of [['A park is not noted for it, so our team will check.'], ['Do you need a park nearby?'], ['It can park 2 cars.'], ['Gas ka likha nahi hai, team check karegi.'], ['We have no furnished flats right now.', []], ['NQ-901 is near a park.', ['NQ-901']], ['If you need a park nearby, NQ-901 fits.', []]]) assert.equal(fix(fine, refs).reply, fine);
+});
+
+test('the AI is told which asked-about details are written, and a list gets a line for each property', async t => {
+  const x = await setup(t, { ...GROQ, homes: true, answer: () => ({ action: 'answer', reply: 'Here is a mix: NQ-104 – 1 kanal house. NQ-109 – 1 kanal plot. Which one suits you?', reason: 'Mix' }) });
+  x.kapso.customer(A, 'Is there gas or a mosque near NQ-104?'); await until(() => x.kapso.sent.length); assert.match(x.prompt(), /They ask about a mosque nearby: not noted[^\n]*gas: /); assert.equal(x.kapso.sent[0].text, 'Here is a mix:\nNQ-104 – 1 kanal house.\nNQ-109 – 1 kanal plot. Which one suits you?');
+});
+
+test('1 kanal is never written as "1 kanal 20 marla"', async t => {
+  const x = await setup(t, { ...GROQ, homes: true, answer: () => ({ action: 'answer', reply: 'We have a 1 kanal, 20 marla house and a 2 kanal (40 marla) one. The other is 1 kanal 5 marla.', reason: 'Size' }) });
+  x.kapso.customer(A, 'Which sizes do you have in DHA Phase 6 houses?'); await until(() => x.kapso.sent.length); assert.equal(x.kapso.sent[0].text, 'We have a 1 kanal house and a 2 kanal one. The other is 1 kanal 5 marla.');
+});
+
+test('Groq: when the day’s free replies are used up, the backup answers and the main one is left alone', async t => {
+  const x = await setup(t, { ...GROQ, answer: b => b.model === 'openai/gpt-oss-120b' ? { status: 429, message: 'Rate limit reached on tokens per day (TPD). Please try again in 2h10m4.5s.' } : { action: 'answer', reply: 'We open at 10 am.', reason: 'Hours' } });
+  x.kapso.customer(A, 'When do you open?'); await until(() => x.kapso.sent.length); x.kapso.customer(B, 'When do you open?'); await until(() => x.kapso.sent.length === 2);
+  assert.deepEqual(x.claude.calls.map(c => c.model), ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'openai/gpt-oss-20b']); assert.equal(x.store.chat(A).needs ?? '', '');
+});
+
+test('Groq: a long wait for the main AI goes to the backup, and if that one is used up the main one is waited for', async t => {
+  let first = true; const minute = { status: 429, after: 40, message: 'Rate limit reached on tokens per minute (TPM). Please try again in 40s.' }, day = { status: 429, message: 'Rate limit reached on tokens per day (TPD). Please try again in 2h10m.' };
+  const x = await setup(t, { ...GROQ, answer: b => b.model === 'openai/gpt-oss-120b' && first ? (first = false, minute) : { reply: 'We open at 10 am.' } });
+  x.kapso.customer(A, 'When do you open?'); await until(() => x.kapso.sent.length); assert.deepEqual(x.claude.calls.map(c => c.model), ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']);
+  x.engine.ai.rests = 0; first = true; x.claude.answer = b => b.model === 'openai/gpt-oss-20b' ? day : first ? (first = false, { ...minute, message: 'tokens per minute (TPM). Please try again in 16s.', after: 16 }) : { reply: 'We open at 10 am.' };
+  const sleep = x.engine.sleep; x.engine.sleep = function (ms) { if (ms > 15e3) x.engine.ai.rests = 0; return sleep.call(this, ms); }; x.kapso.customer(B, 'When do you open?'); await until(() => x.kapso.sent.length === 2); assert.equal(x.store.chat(B).needs, null); assert.equal(x.claude.calls.at(-1).model, 'openai/gpt-oss-120b');
+});
+
+test('Groq: a day limit that says "try again in 20 seconds" does not keep the customer waiting', async t => {
+  const x = await setup(t, { ...GROQ, answer: b => b.model === 'openai/gpt-oss-120b' ? { status: 429, after: 20, message: 'Rate limit reached on tokens per day (TPD). Please try again in 20s.' } : { reply: 'We open at 10 am.' } });
+  x.kapso.customer(A, 'When do you open?'); await until(() => x.kapso.sent.length); assert.equal(x.claude.calls.length, 2); assert.ok(x.engine.ai.rests > Date.now() + 50e3);
 });

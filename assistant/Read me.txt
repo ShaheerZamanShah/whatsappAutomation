@@ -30,7 +30,7 @@ KEEP IN MIND
 
 - The computer must stay on, awake and online.
 - WhatsApp allows replies for 24 hours after a customer's last message. After that, only you can write, from your phone.
-- Groq's free plan allows about 2 replies a minute and 100 a day. When several people write at once, some wait a little longer.
+- Groq's free plan allows about 1 or 2 replies a minute and 40 to 50 a day; after that a simpler backup AI answers until it opens again. When several messages come at once, some wait up to a minute.
 - Open the WhatsApp Business app on your phone at least once every 13 days, or WhatsApp disconnects the number.
 - Reply from your phone or from the Chats page, not from WhatsApp for Windows. Messages sent there may not reach the assistant.
 - Group chats are never answered.

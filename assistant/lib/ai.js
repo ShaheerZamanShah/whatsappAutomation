@@ -1,6 +1,6 @@
 // Writes the replies. The AI gets the matching properties, your business pages and the chat, then decides: answer, pass it to you, or stay quiet.
 import Anthropic from '@anthropic-ai/sdk';
-import { pick, facts } from './retrieve.js';
+import { pick, facts, line } from './retrieve.js';
 import { moneyIn } from '../public/search.js';
 import { money } from '../public/property.js';
 
@@ -11,6 +11,7 @@ export const MODELS = {
   'claude-sonnet-5-5': { name: 'Claude Sonnet 5.5', provider: 'claude', note: 'about 20 times the cost of Haiku', effort: 'low', price: [2, 0.10, 2.5, 10] },
   'claude-opus-5-5': { name: 'Claude Opus 5.5', provider: 'claude', note: 'most capable, about 40 times the cost of Haiku', effort: 'low', price: [4, 0.20, 5, 20] }
 };
+const BACKUP = 'openai/gpt-oss-20b';  // smaller, with a free daily allowance of its own: used when the main one is used up or would keep the customer waiting
 const SEES = 'qwen/qwen3.8-27b';      // the model on Groq that can read pictures
 export const FIRST = { groq: 'openai/gpt-oss-120b', claude: 'claude-haiku-5-5' };
 
@@ -26,7 +27,7 @@ const schema = (collect, lookUp) => {
     details: str('For the owner, in English: the details of that request known from the whole chat, such as "NQ-104 house in DHA Phase 6, Saturday 19 December, 3 pm, Ali". Empty if none.'),
     conflict: str('Check the day, time and property they chose. If one is not possible, such as a day we are closed, a time outside the hours or something already sold, say which and why. Otherwise empty.'),
     missing: list('The details named on the list for that request that are still not known, including any with a conflict. Empty if request is none, if all are known, or if the person cannot or will not say.'),
-    ...(lookUp && { look_up: str('Only if they ask for properties that <properties> does not cover, and the full list might have them: a short English search for them, such as "10 marla house in Johar Town under 3 crore, corner". Otherwise empty.') }),
+    ...(lookUp && { look_up: str('Only if they named exactly what they want and <properties> does not show it: a short English search for it, such as "10 marla house in Johar Town under 3 crore, corner". Empty when they still have to say what they want.') }),
     action: { type: 'string', enum: ['answer', 'handover', 'personal', 'none'] },
     topic: { type: 'string', enum: TOPICS, description: 'Why it is a handover. none for the other actions.' },
     reply: str('The exact WhatsApp message to send. Empty for personal and none.'),
@@ -74,7 +75,7 @@ export function systemPrompt({ settings: s, knowledge }) {
 - <business>: the office, timings, policies and common questions.
 - <properties>, sent with every message: what a search of the full list found for this chat. It starts with a count of everything on the list.
 - What the owner wrote in this chat.
-Prices, availability, sizes, addresses, timings, policies and names come only from there. A detail that is not written there is not known. Never guess, estimate or fill a gap from general knowledge, and never change a figure.
+Prices, availability, sizes, addresses, timings, policies and names come only from there. A detail that is not written there is not known. Never guess, estimate or fill a gap from general knowledge, and never change a figure. What is close to a property is only what stands after "near:". If a park, school, mosque or anything else they ask about is not written, say that it is not noted and that the team will check.
 
 # Answer everything they asked
 People often ask several things at once, in one long message or in many short ones. Write each one under questions first. Then write one reply that deals with all of them in the same order, the small ones too. For several questions, use a short line for each. If one part cannot be answered, answer the rest and say that the team will check that part.
@@ -87,10 +88,21 @@ ${over.map(x => '  - ' + x).join('\n')}
 - personal: the message is clearly private and not about the business, such as family, friends, or someone who plainly knows the owner and is talking about something else. Nothing is sent and the owner is told. A bare greeting like "Salam" or "Hi" is not personal: answer it.
 - none: no reply is needed, for example "ok", "thanks" or a thumbs up after the matter is settled.
 ${self.join('\n')}${self.length ? '\n' : ''}
+# When to ask and when to answer
+Work out what they mean from the whole chat, as a good agent in the office would, then do the one thing that helps them most.
+- They ask about something, such as one property, an area, a price, the office or how buying works: answer it directly. "This one", "it", "the second one" or "the 5 marla house in DHA" is a property from the chat or from <properties>. Work out which one, and ask only when two fit equally well.
+- They only greet you: greet back and ask how you can help. Nothing more.
+- They want to see properties: <properties> says what to do.
+  - ask first: ask one short, natural question about what is not said yet, and offer nothing yet. "We have houses, plots and shops in DHA. Which are you looking for, and is it to buy or to rent?"
+  - enough is known: show the best ones straight away.
+  - show a mix: do not ask what they want again. Say in one line what there is, show some of each kind, then offer to narrow it down.
+- People type fast. Read a misspelled word as the word they meant ("parls" is parks, "hosue" is house) and write it correctly yourself.
+- Never ask for something they already said, and never ask the same thing twice.
+- Speak of a visit, a day or a time only when they like one property or ask to see it.
+
 # Offering properties
-- Offer only properties marked Available, and at most ${s.perReply} in one reply, best fit first. Put each on its own line: size and type, place${s.sharePrice ? ', price (always, when one is written)' : ''}${s.shareRef ? ', and its reference' : ''}, then one or two facts they care about. Write it as a natural line, never in the | form of the list. If more fit, say how many. A buyer is never offered a rental, or the other way round.
-- ${s.askFirst ? 'When they have not said what they need, ask one short question first (buy or rent, type, area or budget) before showing properties.' : 'When what they want is broad, show a few straight away and ask one thing that narrows it down: buy or rent, type, area or budget.'}
-- ${s.closest ? 'If nothing fits everything they want, say so plainly, then offer the closest one or two and say what is different, such as bigger, another area or how much over the budget. "differs" on each line tells you.' : 'If nothing fits everything they want, say so plainly and do not offer something different. Ask if the team should look for one.'} This is answer, not handover.${s.sharePrice ? '' : '\n- Never write a price or a price range. Say that the team shares prices personally, and put it under for_team.'}${s.shareBlock ? '' : '\n- Never give the block, street or exact address. Say that the team shares the exact location before a visit.'}${s.shareRef ? '' : '\n- Do not write reference numbers. Still list them under refs.'}${s.invite ? '\n- When they like a property, ask if they want to visit it.' : ''}
+- Offer only properties marked Available, best fit first, at most ${s.perReply} in one reply unless <properties> gives another number. Put each on its own line: size and type, place${s.sharePrice ? ', price (always, when one is written)' : ''}${s.shareRef ? ', and its reference' : ''}, then one or two facts they care about. Write it as a natural line, never in the | form of the list. If more fit, say how many. A buyer is never offered a rental, or the other way round.
+- ${s.closest ? 'If nothing fits everything they want, say so plainly, then offer the closest one or two and say what is different, such as bigger, another area or how much over the budget. "differs" on each line tells you.' : 'If nothing fits everything they want, say so plainly and do not offer something different. Ask if the team should look for one.'} This is answer, not handover.${s.sharePrice ? '' : '\n- Never write a price or a price range. Say that the team shares prices personally, and put it under for_team.'}${s.shareBlock ? '' : '\n- Never give the block, street or exact address. Say that the team shares the exact location before a visit.'}${s.shareRef ? '' : '\n- Do not write reference numbers. Still list them under refs.'}${s.invite ? '\n- When they like one property, ask if they want to visit it. Under a list, ask instead which one they like or what you should change.' : ''}
 
 ${s.collect.length ? `# Details to collect before passing a request on
 The team can act on these requests only when it has the details:
@@ -180,8 +192,9 @@ function explainGroq(status, message, headers) {
   if (status === 413 || /request too large|reduce the length/i.test(message)) return new AIError('That was too long for Groq’s free plan. Shorten your business pages, or use Claude.');
   if (status === 429) {
     const wait = Number(headers.get('retry-after')) * 1000 || duration(message.match(/try again in ([\dhms.]+)/i)?.[1]) || 20e3;
-    if (wait > 70e3) return new AIError(`Groq’s free limit is used up. It opens again in ${nice(wait)}.`);
-    return new AIError('Groq’s free limit for this minute was reached.', true, wait + 500);
+    // the day's limit can also ask for a few seconds, again and again, when it is almost open: that is no reason to keep the customer waiting
+    if (wait > 70e3 || /per day/i.test(message)) return Object.assign(new AIError(`Groq’s free limit is used up. It opens again in ${nice(wait)}.`, wait <= 70e3, wait <= 70e3 ? wait + 500 : 0), { until: Date.now() + Math.min(Math.max(wait, 60e3), 15 * 60e3) });
+    return Object.assign(new AIError('Groq’s free limit for this minute was reached.', true, wait + 500), { until: wait > 15e3 ? Date.now() + wait : 0 });
   }
   if (status >= 498) return new AIError('Groq is busy right now.', true);
   if (/does not match|failed to (validate|generate)|json_validate/i.test(message)) return Object.assign(new AIError('The AI’s answer had the wrong format.', true), { form: true });
@@ -191,7 +204,7 @@ function explainGroq(status, message, headers) {
 
 export class AI {
   constructor({ keys = {}, claudeBase, groqBase } = {}) {
-    this.keys = keys; this.groqBase = groqBase || 'https://api.groq.com/openai/v1'; this.limits = null;
+    this.keys = keys; this.groqBase = groqBase || 'https://api.groq.com/openai/v1'; this.limits = null; this.rests = 0;
     this.claude = new Anthropic({ ...(keys.claude && { apiKey: keys.claude }), ...(claudeBase && { baseURL: claudeBase }), maxRetries: 3, timeout: 60000 });
   }
 
@@ -210,18 +223,23 @@ export class AI {
       try { data = t ? JSON.parse(t) : {}; } catch { data = {}; }
     } catch { throw new AIError('No connection to Groq. Check the internet connection.', true); }
     const left = res.headers.get('x-ratelimit-remaining-requests'), most = res.headers.get('x-ratelimit-limit-requests');
-    if (count && left !== null && most !== null) this.limits = { left: Number(left), most: Number(most), at: Date.now() };     // requests a day
+    if (count && body.model !== BACKUP && left !== null && most !== null) this.limits = { left: Number(left), most: Number(most), at: Date.now() };     // requests a day
     if (!res.ok) throw explainGroq(res.status, data.error?.message ?? '', res.headers);
     return data.choices?.[0] ?? {};
   }
 
   async askGroq(model, { system, user, form, max = 2500, effort }) {
     const m = MODELS[model], ask = max => this.groq({
-      model, max_completion_tokens: max, ...(m.effort && { reasoning_effort: effort ?? m.effort }),
+      model: Date.now() < this.rests ? BACKUP : model, max_completion_tokens: max, ...(m.effort && { reasoning_effort: effort ?? m.effort }),
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
       response_format: { type: 'json_schema', json_schema: { name: 'whatsapp_reply', strict: true, schema: form } }
     });
-    let r; try { r = await ask(max); } catch (e) { if (!e.form) throw e; r = await ask(max + 1500); }       // usually cut off: Groq counts the room we ask for, so the first try asks for little
+    let r; try { r = await ask(max); } catch (e) {
+      const rest = this.rests - Date.now();
+      if (e.until && rest <= 0) { this.rests = e.until; return this.askGroq(model, { system, user, form, max, effort }); }
+      if (e.until && !e.retry && rest < 70e3) throw new AIError(e.message, true, rest + 500);              // the backup is used up, but the main one opens in a moment
+      if (!e.form) throw e; r = await ask(max + 1500);
+    }       // usually cut off: Groq counts the room we ask for, so the first try asks for little
     return { text: r.message?.content ?? '', refused: !!r.message?.refusal, cost: 0 };
   }
 
@@ -266,10 +284,10 @@ export class AI {
   async reply({ settings, knowledge, properties = [], messages, waiting, name, now, passed, handed, patient = f => f() }) {
     const model = this.model(settings), free = MODELS[model].provider === 'groq', recent = free ? messages.slice(-24) : messages;     // a shorter history keeps within Groq's free limit
     const words = waiting.map(m => m.text ?? '').join(' '), about = facts(knowledge, words, free ? 7000 : 60000), system = systemPrompt({ settings, knowledge: about.pages });
-    const build = lookUp => { const found = properties.length ? pick(properties, { messages, waiting, lookUp, settings }) : { text: 'There are no properties on the list yet.', shown: [], all: true }; return { found, user: chatPrompt({ messages: recent, waiting, name, now, properties: found.text, extra: about.extra, passed, handed, script: settings.language === 'Urdu script' }) }; };
+    const build = lookUp => { const found = properties.length ? pick(properties, { messages, waiting, lookUp, settings }) : { text: 'There are no properties on the list yet.', shown: [], all: true }; return { found, user: chatPrompt({ messages: recent, waiting, name, now, properties: found.text + asked(words, found.shown, settings), extra: about.extra, passed, handed, script: settings.language === 'Urdu script' }) }; };
     let cost = 0, at = build('');
-    const once = async (user, form) => { const o = unpromise(shape(await (free ? this.askGroq : this.askClaude).call(this, model, { system, form, user, max: words.length > 200 || waiting.length > 3 ? 2600 : 1700 }))); cost += o.cost; return o; };
-    const plain = schema(settings.collect, false), wide = at.found.all || at.found.need ? plain : schema(settings.collect, true);     // a second search only when the first one had nothing to go on
+    const once = async (user, form) => { const o = sayUnknown(unpromise(shape(await (free ? this.askGroq : this.askClaude).call(this, model, { system, form, user, max: words.length > 200 || waiting.length > 3 ? 2600 : 1700 }))), { system, user, shown: at.found.shown, all: properties, settings }); cost += o.cost; return o; };
+    const plain = schema(settings.collect, false), wide = at.found.all || (at.found.need && at.found.step !== 'ask') ? plain : schema(settings.collect, true);     // a second search only when the first one had nothing to go on
     let first = await once(at.user, wide);
     if (first.lookUp) { const more = build(first.lookUp); if (more.found.shown.some(p => !at.found.shown.includes(p))) { at = more; first = await patient(() => once(at.user, plain)); } }
     const context = { system, user: at.user, shown: at.found.shown, all: properties, settings };
@@ -294,7 +312,7 @@ function shape({ text, refused, cost }) {
   if (refused) return { action: 'handover', topic: 'unknown', reply: '', refs: [], questions: [], skipped: [], summary: '', reason: 'The AI declined to answer this one', request: '', details: '', missing: [], cost };
   let o;
   try { o = JSON.parse(text); } catch { throw new AIError('The AI’s answer was cut off.', true); }
-  let reply = String(o.reply ?? '').replace(/\*\*(.+?)\*\*/g, '*$1*').replace(/(?<=\p{L})( ji)? (sahab|sahib|saab|sahiba)(?!\p{L})/giu, ' ji').replace(/(?<=\p{L})( جی)? (صاحب|صاحبہ)(?!\p{L})/gu, ' جی').trim().slice(0, 4000);
+  let reply = String(o.reply ?? '').replace(/\*\*(.+?)\*\*/g, '*$1*').replace(/(\d+(?:\.\d+)?) (kanal|کنال)[,\s(]+(?:the same as )?(\d+) (?:marla|مرلہ)\)?/gi, (all, k, w, m) => Number(m) === k * 20 ? `${k} ${w}` : all).replace(/(?<=\p{L})( ji)? (sahab|sahib|saab|sahiba)(?!\p{L})/giu, ' ji').replace(/(?<=\p{L})( جی)? (صاحب|صاحبہ)(?!\p{L})/gu, ' جی').replace(/^([A-Z]{1,6}-\d{1,6})\s*\|\s*/gm, '$1: ').replace(/[ \t]*\|[ \t]*/g, ', ').replace(/(?<=[.:;]) +(?=[A-Z]{1,6}-\d{1,6} ?[:–-] )/g, '\n').trim().slice(0, 4000);
   let action = o.action;
   if (action === 'personal' || action === 'none') reply = '';
   else if (action !== 'answer' || !reply) action = 'handover';
@@ -315,6 +333,44 @@ function wrongScript(o, waiting, fixed = 'same') {
   if (urdu(theirs) > latin(theirs) && urdu(o.reply) < latin(o.reply)) return 'They wrote in Urdu script (اردو), so write the reply in Urdu script.';
   if (!urdu(theirs) && urdu(o.reply) > latin(o.reply)) return 'They wrote in English letters, so write the reply in English letters: English or Roman Urdu, whichever they used.';
   return '';
+}
+
+// A park, a school or gas is only mentioned when it is written for that property, or in the business pages. Not written is not a "no" either.
+// The sentence that says more than is known is put right here, so the customer does not wait for a second answer.
+const THINGS = {
+  park: [/(?<!\b(?:car|can|to|you) )\bparks?\b(?! \d)|پارک(?!نگ)/i, 'a park nearby', 'qareeb park', 'قریب پارک'], school: [/\bschools?\b|سکول/i, 'a school nearby', 'qareeb school', 'قریب سکول'], mosque: [/\b(mosque|masjid)s?\b|مسجد/i, 'a mosque nearby', 'qareeb masjid', 'قریب مسجد'],
+  hospital: [/\b(hospital|clinic)s?\b|ہسپتال|اسپتال/i, 'a hospital nearby', 'qareeb hospital', 'قریب ہسپتال'], market: [/\b(markets?|bazaa?rs?)\b(?! (price|rate|value))|مارکیٹ|بازار/i, 'a market nearby', 'qareeb market', 'قریب مارکیٹ'], mall: [/\bmalls?\b/i, 'a mall nearby', 'qareeb mall', 'قریب مال'],
+  university: [/\b(university|college)\b|یونیورسٹی|کالج/i, 'a university nearby', 'qareeb university', 'قریب یونیورسٹی'], metro: [/\bmetro\b|میٹرو/i, 'the metro', 'metro', 'میٹرو'], gas: [/\bgas\b|گیس/i, 'gas', 'gas', 'گیس'], solar: [/\bsolar\b|سولر/i, 'solar', 'solar', 'سولر'], lift: [/\b(lift|elevator)\b|لفٹ/i, 'a lift', 'lift', 'لفٹ'],
+  pool: [/\bpool\b|سوئمنگ/i, 'a pool', 'pool', 'سوئمنگ پول'], basement: [/\bbasement\b|بیسمنٹ/i, 'a basement', 'basement', 'بیسمنٹ'], furnished: [/\b(un)?furnished\b|فرنشڈ/i, 'furniture', 'furniture', 'فرنیچر'], garden: [/\b(garden|lawn)\b(?! town)|باغ|لان(?!\p{L})/iu, 'a garden', 'garden', 'باغ']
+};
+const NO = /\b(no|not|without|nahi|nahin|nai|unfurnished)\b|n['’]t\b|نہیں/i, NOTED = /\b(noted?|mention\w*|listed|written|shows?|details?|information|info|data|sure|know|records?|likh\w*|maloom|pata|zikr)\b|معلوم|لکھ|ذکر|درج|تفصیل/i, TEAM = /\b(team|check|confirm)\b|ٹیم|چیک|[?؟]/i;
+// "It doesn't have gas": a flat no, unless it goes on to say that it is only not listed.
+const flat = (re, part) => new RegExp(`(?:(?:n['’]t|\\bnot) (?:have|include|offer|come with)|\\b(?:has|have)(?= no\\b))(?: any| an?| no)? (?:${re.source})(?!\\W+(?:\\w+\\W+){0,3}(?:note|mention|list|written|record|detail|info))`, re.flags).test(part);
+// What the listings say about the things in the newest messages, so nobody has to work it out from a gap.
+export function asked(words, shown, settings) {
+  const rows = Object.entries(THINGS).filter(([, [re]]) => re.test(words)).map(([, [re, name]]) => { const has = shown.filter(p => re.test(line(p, settings))).map(p => p.ref); return `${name}: ${has.length ? 'written for ' + has.join(', ') + '. Not noted for the others' : 'not noted for any of these'}`; });
+  return rows.length && shown.length ? `\nThey ask about ${rows.join('; ')}. Not noted means that nobody knows: never say yes or no, say that it is not noted and that the team will check.` : '';
+}
+export function sayUnknown(o, { system, user, shown, all, settings }) {
+  if (!o.reply || o.silent) return o;
+  const by = new Map(all.map(p => [p.ref.toUpperCase(), p])), refs = o.refs.map(r => by.get(r.toUpperCase())).filter(Boolean), other = system.slice(system.lastIndexOf('<business>')) + (user.match(/<business_details>[\s\S]*?<\/business_details>/)?.[0] ?? '') + (user.match(/^.* OWNER: .*$/gm) ?? []).join('\n'), found = [];
+  const words = o.language === 'Urdu script' || /[\u0600-\u06FF]/.test(o.reply) ? 3 : o.language === 'Roman Urdu' ? 2 : 1, team = o.reply.split(/(?<=[.!?۔])\s+|\n/).some(x => /\bteam\b|ٹیم/i.test(x));
+  const parts = o.reply.split(/((?<=[.!?۔])\s+|\n+)/).map(part => {
+    if (TEAM.test(part) || NO.test(part) && NOTED.test(part) && !Object.values(THINGS).some(([re]) => flat(re, part))) return part;                              // already said as not known
+    const named = [...part.toUpperCase().matchAll(/\b[A-Z]{1,6}[-‑–]\d{1,6}\b/g)].map(m => by.get(m[0].replace(/[‑–]/, '-'))).filter(Boolean), about = named.length ? named : refs.length === 1 ? refs : shown;
+    if (NO.test(part) && about === shown) return part;                                                  // "we have no furnished flats" is about the whole list
+    const text = about.map(p => line(p, settings)).join('\n') + other, odd = Object.entries(THINGS).filter(([, [re]]) => { const m = part.match(re); return m && !re.test(text) && !/\b(if|agar)\b|اگر/i.test(part.slice(0, m.index)); });
+    if (!odd.length) return part;
+    if (moneyIn(part).length || named.length && part.split(',').length > 2) {                           // a line that offers a property: only the piece that is not known goes
+      const bits = part.split(/(,\s*|\s[–-]\s|\sand\s)/), keep = []; for (let i = 0; i < bits.length; i += 2) if (!odd.some(([, [re]]) => re.test(bits[i])) || moneyIn(bits[i]).length || /\b[A-Z]{1,6}[-‑–]\d/.test(bits[i])) keep.push((keep.length ? bits[i - 1] : '') + bits[i]);
+      return keep.join('').replace(/[\s,–-]+$/, '').replace(/([^.!?۔])$/, /[.۔]\s*$/.test(part) ? '$1.' : '$1');
+    }
+    const fresh = odd.filter(([k]) => !found.includes(k)); found.push(...fresh.map(([k]) => k)); if (!fresh.length) return '';
+    const what = fresh.map(([, x]) => x[words]);
+    return words === 3 ? `اس کے لیے ${what.join(' اور ')} کی تفصیل ہمارے پاس نہیں لکھی${team ? '۔' : '، ہماری ٹیم چیک کر کے بتائے گی۔'}` : words === 2 ? `Is ke liye ${what.join(' aur ')} ki detail hamare paas likhi nahi hai${team ? '.' : ', hamari team check kar ke bata degi.'}` : `We have no note about ${what.join(' or ')} for this one${team ? '.' : ', so our team will check and tell you.'}`;
+  });
+  const reply = parts.join('').replace(/[ \t]{2,}/g, ' ').trim(); if (reply === o.reply) return o;
+  return { ...o, reply, team: found.length && o.action === 'answer' ? [o.team, ...found.filter(k => !o.team.toLowerCase().includes(k)).map(k => THINGS[k][1])].filter(Boolean).join(', ') : o.team };
 }
 
 // Every price and reference in a reply has to exist in what the AI was given. Anything else was made up.

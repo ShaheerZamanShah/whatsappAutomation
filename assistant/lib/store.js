@@ -27,7 +27,7 @@ export const DEFAULTS = {
   emoji: 'none',           // none | few
   language: 'same',        // same as the customer | English | Roman Urdu | Urdu script
   greeting: '', introduce: true,
-  perReply: 3, askFirst: false, closest: true, invite: true,
+  perReply: 3, vague: 'ask', closest: true, invite: true,
   sharePrice: true, shareBlock: true, shareRef: true,
   // quiet: pass it to you and stop in that chat. stay: pass it to you and keep answering. self: the assistant deals with it alone.
   handle: { unknown: 'stay', discount: 'quiet', complaint: 'quiet', person: 'quiet', request: 'stay', media: 'stay' },

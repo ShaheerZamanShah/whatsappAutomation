@@ -37,7 +37,7 @@ const numbers = v => [...new Set((Array.isArray(v) ? v : []).map(phone).filter(n
 const ready = p => !!store.get('ready ' + p);
 const ends = k => k ? '••••' + k.slice(-4) : null;
 
-const CHOICES = { tone: ['friendly', 'professional', 'respectful', 'direct'], length: ['short', 'medium', 'full'], emoji: ['none', 'few'], language: ['same', 'English', 'Roman Urdu', 'Urdu script'] };
+const CHOICES = { tone: ['friendly', 'professional', 'respectful', 'direct'], length: ['short', 'medium', 'full'], emoji: ['none', 'few'], language: ['same', 'English', 'Roman Urdu', 'Urdu script'], vague: ['ask', 'show'] };
 const HANDLE = { unknown: ['stay', 'quiet', 'self'], discount: ['quiet', 'stay', 'self'], complaint: ['quiet', 'stay'], person: ['quiet', 'stay'], request: ['stay', 'quiet'], media: ['stay', 'quiet', 'self'] };
 
 function cleanSettings(b) {
@@ -49,7 +49,7 @@ function cleanSettings(b) {
   if ('assistantName' in b) out.assistantName = line(b.assistantName, 40) || now.assistantName;
   if ('rules' in b) out.rules = (Array.isArray(b.rules) ? b.rules : []).map(r => ({ text: line(r?.text ?? r, 300), on: r?.on !== false })).filter(r => r.text).slice(0, 40);
   for (const [k, all] of Object.entries(CHOICES)) if (all.includes(b[k])) out[k] = b[k];
-  for (const k of ['introduce', 'askFirst', 'closest', 'invite', 'sharePrice', 'shareBlock', 'shareRef', 'stepIn']) if (typeof b[k] === 'boolean') out[k] = b[k];
+  for (const k of ['introduce', 'closest', 'invite', 'sharePrice', 'shareBlock', 'shareRef', 'stepIn']) if (typeof b[k] === 'boolean') out[k] = b[k];
   if ('greeting' in b) out.greeting = line(b.greeting, 300);
   if ('perReply' in b) out.perReply = clamp(b.perReply, 1, 6, now.perReply);
   if (b.handle && typeof b.handle === 'object') out.handle = { ...now.handle, ...Object.fromEntries(Object.entries(HANDLE).filter(([k, all]) => all.includes(b.handle[k])).map(([k]) => [k, b.handle[k]])) };
