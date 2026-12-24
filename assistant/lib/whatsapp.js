@@ -18,11 +18,11 @@ export class WhatsApp {
   constructor({ key, numberId, base = process.env.KAPSO_BASE || 'https://api.kapso.ai' }) { this.key = key; this.numberId = numberId; this.base = base; this.skew = 0; }
 
   async call(method, path, body) {
-    let res, data = {};
+    let res, data = {}; const form = body instanceof FormData;
     try {
       res = await fetch(this.base + path, {
-        method, headers: { 'X-API-Key': this.key, ...(body && { 'Content-Type': 'application/json' }) },
-        body: body && JSON.stringify(body), signal: AbortSignal.timeout(20000)
+        method, headers: { 'X-API-Key': this.key, ...(body && !form && { 'Content-Type': 'application/json' }) },
+        body: form ? body : body && JSON.stringify(body), signal: AbortSignal.timeout(form ? 40000 : 20000)
       });
       const t = await res.text();
       try { data = t ? JSON.parse(t) : {}; } catch { data = {}; }
@@ -49,9 +49,18 @@ export class WhatsApp {
     return { messages: (r.data ?? []).map(read).filter(Boolean), raw: r.data?.length ?? 0, after: r.paging?.cursors?.after ?? null };
   }
 
-  async send(chat, text) {
+  send(chat, text) { return this.post(chat, { type: 'text', text: { body: text, preview_url: false } }); }
+  // A photo is uploaded first and then sent by its number, so no public address is needed.
+  sendPhoto(chat, media, caption) { return this.post(chat, { type: 'image', image: { id: media, ...(caption && { caption }) } }); }
+  async upload(photo) {
+    const f = new FormData(); f.set('messaging_product', 'whatsapp'); f.set('type', 'image/jpeg'); f.set('file', new Blob([photo], { type: 'image/jpeg' }), 'photo.jpg');
+    const r = await this.call('POST', `/meta/whatsapp/v24.0/${this.numberId}/media`, f);
+    if (!r.id) throw new WhatsAppError('WhatsApp did not accept the photo.');
+    return String(r.id);
+  }
+  async post(chat, message) {
     const to = chat.phone ? { to: chat.phone } : { recipient_type: 'individual', recipient: chat.user_id };
-    const r = await this.call('POST', `/meta/whatsapp/v24.0/${this.numberId}/messages`, { messaging_product: 'whatsapp', ...to, type: 'text', text: { body: text, preview_url: false } });
+    const r = await this.call('POST', `/meta/whatsapp/v24.0/${this.numberId}/messages`, { messaging_product: 'whatsapp', ...to, ...message });
     const id = r.messages?.[0]?.id;
     if (!id) throw new WhatsAppError('WhatsApp did not confirm the message was sent.', { retry: true });
     return id;

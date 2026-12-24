@@ -28,6 +28,7 @@ export const DEFAULTS = {
   language: 'same',        // same as the customer | English | Roman Urdu | Urdu script
   greeting: '', introduce: true,
   perReply: 3, vague: 'ask', closest: true, invite: true,
+  photos: 4,               // how many photos of a property go out at a time, 0 for none
   sharePrice: true, shareBlock: true, shareRef: true,
   // quiet: pass it to you and stop in that chat. stay: pass it to you and keep answering. self: the assistant deals with it alone.
   handle: { unknown: 'stay', discount: 'quiet', complaint: 'quiet', person: 'quiet', request: 'stay', media: 'stay' },
@@ -69,6 +70,8 @@ export class Store {
       CREATE INDEX IF NOT EXISTS by_chat ON messages(chat, ts);
       CREATE INDEX IF NOT EXISTS by_waiting ON messages(waiting) WHERE waiting = 1;
       CREATE TABLE IF NOT EXISTS properties(id INTEGER PRIMARY KEY, ref TEXT NOT NULL UNIQUE COLLATE NOCASE, data TEXT NOT NULL, updated INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS photos(id TEXT PRIMARY KEY, property INTEGER NOT NULL, place INTEGER NOT NULL, data BLOB NOT NULL, small BLOB NOT NULL, media TEXT);
+      CREATE INDEX IF NOT EXISTS by_property ON photos(property, place);
       CREATE TABLE IF NOT EXISTS sent(id TEXT PRIMARY KEY, ts INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);`);
     if (!this.db.prepare('PRAGMA table_info(messages)').all().some(c => c.name === 'edited')) this.db.exec('ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0');
@@ -153,7 +156,8 @@ export class Store {
   sentSince(ts) { return this.q('SELECT COUNT(*) AS n FROM sent WHERE ts >= ?').get(ts).n; }
   spend(month, add = 0) { const v = this.get('spend ' + month, 0) + add; if (add) this.set('spend ' + month, v); return v; }
   lastFrom(chat, who) { return this.q('SELECT MAX(ts) AS ts FROM messages WHERE chat = ? AND who = ?').get(chat, who).ts ?? 0; }
-  repliesSince(chat, ts) { return this.q("SELECT COUNT(*) AS n FROM messages WHERE chat = ? AND who = 'assistant' AND ts >= ?").get(chat, ts).n; }
+  repliesSince(chat, ts) { return this.q("SELECT COUNT(*) AS n FROM messages WHERE chat = ? AND who = 'assistant' AND type != 'image' AND ts >= ?").get(chat, ts).n; }
+  photosSent(chat) { return this.q("SELECT meta FROM messages WHERE chat = ? AND who = 'assistant' AND type = 'image' AND meta IS NOT NULL").all(chat).map(m => JSON.parse(m.meta)); }
   endedPauses(now) { return this.q('SELECT * FROM chats WHERE paused_until > 0 AND paused_until <= ?').all(now); }
   close() { this.db.close(); }
 }

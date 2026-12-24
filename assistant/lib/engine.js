@@ -1,5 +1,7 @@
 // Decides what happens to every message: wait, answer, step aside, or tell the owner.
 import { phone } from './store.js';
+import { caption } from './retrieve.js';
+import { noPhotos } from './ai.js';
 
 const MIN = 60e3, HOUR = 60 * MIN;
 const STOP = /^(stop|unsubscribe|stop (messages?|replies)|band kar(o|en|ein|do)|بند کر(و|یں|دیں)?)[.! ]*$/i;
@@ -16,13 +18,13 @@ export class Engine {
     this.makeAI = makeAI; this.makeWhatsApp = makeWhatsApp;
     this.seen = new Set(); this.busy = new Set(); this.tries = new Map(); this.attempts = new Map(); this.problems = {};
     this.queue = Promise.resolve(); this.lastSync = 0; this.fails = 0;
-    const last = store.get('sending'); if (last) this.attempts.set(last.chat, last);                    // a reply that was going out when the program was cut off
+    const last = store.get('sending'); if (last) this.attempts.set(last.chat, [last]);                  // a reply that was going out when the program was cut off
     this.connect();
   }
 
-  connect() {
-    const { keys, settings } = this.store;
-    this.ai = this.makeAI(keys);
+  connect(fresh) {                  // fresh: the AI whose key was just checked
+    const { keys, settings } = this.store, ai = this.makeAI(keys);
+    this.ai = this.ai ? ai.keep(this.ai, fresh) : ai;
     this.wa = keys.kapso && settings.phoneNumberId ? this.makeWhatsApp(keys.kapso, settings.phoneNumberId) : null;
   }
 
@@ -99,12 +101,12 @@ export class Engine {
       if (live && !fresh && now - m.ts < 24 * HOUR && chat.paused_until <= now && !ACK.test(m.text) && m.type !== 'sticker') this.flag(id, LATE, true);
       return;
     }
-    const tried = this.attempts.get(id), ours = tried && tried.text === m.text && Math.abs(now - tried.at) < 5 * MIN && m.origin !== 'business_app';
+    const ours = m.origin !== 'business_app' && this.tried(id).find(a => !a.id && (a.type ?? 'text') === m.type && (m.type === 'image' || a.text === m.text) && Math.abs(now - a.at) < 5 * MIN);
     const machine = !ours && m.origin === 'cloud_api', before = machine && m.ts < s.get('live', 0);      // sent by a program, but not by this one
-    s.addMessage({ id: m.id, chat: id, ts: m.ts, received: Date.now(), who: ours || before ? 'assistant' : 'you', type: m.type, text: m.text, status: m.status });
+    s.addMessage({ id: m.id, chat: id, ts: m.ts, received: Date.now(), who: ours || before ? 'assistant' : 'you', type: m.type, text: m.text, status: m.status, meta: ours?.meta });
     if (before) return;                                                                                // from the time another copy looked after this number
     if (machine) this.problem('twin', 'Another copy of the assistant, or another tool in Kapso, is also writing to your customers. Keep only one switched on, or people get two answers.');
-    if (ours) { s.markSent(m.id, m.ts); tried.id = m.id; s.settle(s.waiting(id).filter(x => x.ts <= m.ts).map(x => x.id)); } else this.ownerReplied(id, m.ts);
+    if (ours) { s.markSent(m.id, m.ts); ours.id = m.id; if (m.type !== 'image') s.settle(s.waiting(id).filter(x => x.ts <= m.ts).map(x => x.id)); } else this.ownerReplied(id, m.ts);
   }
 
   remember(id) { this.seen.add(id); if (this.seen.size > 5000) this.seen = new Set([...this.seen].slice(-2500)); }
@@ -212,9 +214,10 @@ export class Engine {
     const knowledge = this.knowledge.pages();
     let out;
     try {
-      out = await this.patient(() => this.ai.reply({ settings: cfg, knowledge, properties: this.properties.all(), messages: s.history(id, 40), waiting: batch, name: chat.name, now: this.now(), patient: fn => this.patient(fn), handed: this.handed.has(id), passed: chat.needs?.split('\n').filter(x => !SOFT.has(x)).join('; ') }));
+      out = await this.patient(() => this.ai.reply({ settings: cfg, knowledge, properties: this.properties.all(), messages: s.history(id, 60), waiting: batch, name: chat.name, now: this.now(), patient: fn => this.patient(fn), handed: this.handed.has(id), passed: chat.needs?.split('\n').filter(x => !SOFT.has(x)).join('; ') }));
       this.problem('ai'); s.spend(this.month(), out.cost);
     } catch (e) { this.problem('ai', e.message); throw e; }
+    if (out.photos?.length) await this.upload(this.choose(id, out.photos, batch[0].id), chat);       // before taking the lock, so other chats don't wait for it
 
     await this.patient(() => this.lock(async () => {
       if (chat.kind === 'wa') await this.pull();                       // did you reply, or did they write more, while the AI was thinking?
@@ -224,7 +227,8 @@ export class Engine {
       this.tries.delete(id);
       if (out.summary) s.patchChat(id, { summary: out.summary });
       const about = [...new Set(out.refs.map(r => r.toUpperCase()))].filter(r => this.properties.all().some(p => p.ref.toUpperCase() === r));
-      const meta = { reason: out.reason, action: out.action, ...(about.length && { refs: about }), ...(out.questions.length > 1 && { questions: out.questions }), ...(out.request && { request: out.request, missing: out.missing.length }) };
+      const meta = { reason: out.reason, action: out.action, ...(about.length && { refs: about }), ...(out.near && { near: out.near }), ...(out.questions.length > 1 && { questions: out.questions }), ...(out.request && { request: out.request, missing: out.missing.length }) };
+      if (out.photos?.length) await this.showPhotos(id, out, batch[0].id);
       if (out.reply) await this.deliver(id, out.reply, meta);
       s.settle(ids);
       if (out.action === 'answer' && SOFT.has(s.chat(id).needs)) s.patchChat(id, { needs: null, needs_at: null });
@@ -248,18 +252,59 @@ export class Engine {
     const s = this.store, chat = s.chat(id), ts = this.now();
     let mid = `sim.${ts}.${Math.random().toString(36).slice(2, 8)}`;
     if (chat.kind === 'wa') {
-      const tried = this.attempts.get(id);
-      if (tried?.text === text && this.now() - tried.at < 5 * MIN) {      // an earlier try may have gone out even though it reported an error
-        await this.pull();
-        if (tried.id) { this.attempts.delete(id); return; }
+      const before = this.tried(id).find(a => a.text === text && (a.type ?? 'text') === 'text');
+      if (before) {                                                       // an earlier try may have gone out even though it reported an error
+        await this.pull(); this.attempts.set(id, this.tried(id).filter(a => a !== before));
+        if (before.id) return;
       }
-      const mine = { text, at: this.now(), id: null };
-      this.attempts.set(id, mine); s.set('sending', { ...mine, chat: id });
-      mid = await this.wa.send(chat, text);
-      this.attempts.delete(id); s.set('sending', null);
+      mid = await this.sending(id, { type: 'text', text }, () => this.wa.send(chat, text));
       s.markSent(mid, ts);
     }
     s.addMessage({ id: mid, chat: id, ts, received: Date.now(), who: 'assistant', type: 'text', text, status: 'sent', meta });
+  }
+  tried(id) { return (this.attempts.get(id) ?? []).filter(a => this.now() - a.at < 5 * MIN); }
+  // Remembers what is going out until WhatsApp confirms it, so its copy in the chat is never taken for a message of yours.
+  async sending(id, what, go) {
+    const mine = { ...what, at: this.now(), id: null }; this.attempts.set(id, [...this.tried(id), mine]); this.store.set('sending', { ...mine, chat: id });
+    const mid = await go(); this.attempts.set(id, this.tried(id).filter(a => a !== mine)); this.store.set('sending', null); return mid;
+  }
+
+  /* ---------- photos ---------- */
+
+  // The next photos this person has not seen, as many as you chose. to: the message being answered, so a reply that has to be tried again does not bring the same photos twice.
+  choose(id, refs, to) {
+    const s = this.store, sent = s.photosSent(id), seen = new Set(sent.map(x => x.photo)), now = new Set(sent.filter(x => x.to === to).map(x => x.photo)), room = s.settings.monthlyLimit - s.sentSince(this.month()) - 1;
+    const list = refs.map(r => this.properties.byRef(r)).filter(p => p?.photos.length).slice(0, 3), most = s.settings.photos, share = i => Math.max(1, Math.floor(most / list.length) + (i < most % list.length ? 1 : 0));      // your number is for all of them together
+    const all = list.flatMap((p, n) => { const left = p.photos.filter(x => !now.has(x)), fresh = left.filter(x => !seen.has(x)), done = p.photos.length - left.length; return (fresh.length || done ? fresh : left).slice(0, Math.max(0, share(n) - done)).map((photo, i) => ({ photo, ref: p.ref, text: i || done ? '' : caption(p, s.settings) })); });
+    return s.chat(id).kind === 'wa' ? all.slice(0, Math.max(0, room)) : all;
+  }
+  async upload(list, chat, again = false) {
+    if (chat.kind !== 'wa') return;
+    await Promise.all(list.map(async x => { const row = this.properties.photo(x.photo), m = row?.media && JSON.parse(row.media), number = this.store.settings.phoneNumberId;
+      if (!row || (!again && m?.number === number && Date.now() - m.at < 25 * 24 * HOUR)) return;
+      try { this.properties.setMedia(x.photo, { id: await this.patient(() => this.wa.upload(row.data), 1), number, at: Date.now() }); } catch (e) { this.properties.setMedia(x.photo, null); this.log('photo', e); } }));
+  }
+  // Photos go out first and the reply follows, so the question at its end is the last thing they read.
+  async showPhotos(id, out, to) {
+    const s = this.store, chat = s.chat(id), list = this.choose(id, out.photos, to); let went = s.photosSent(id).filter(x => x.to === to).length;
+    for (const x of list) if (await this.sendPhoto(id, chat, { ...x, to })) went++; else break;
+    if (!went) { this.flag(id, `Photos of ${out.photos.join(', ')} could not be sent. Please send them from your phone`); Object.assign(out, noPhotos(out, true)); }
+    else if (list.length && chat.kind === 'wa') await this.sleep(1200);                       // gives the photos a head start, WhatsApp needs a moment for them
+  }
+  async sendPhoto(id, chat, x) {
+    const s = this.store, ts = this.now(), meta = { photo: x.photo, refs: [x.ref], to: x.to };
+    let mid = `sim.${ts}.${Math.random().toString(36).slice(2, 8)}`;
+    if (chat.kind === 'wa') for (let again = false; ; again = true) {
+      const media = JSON.parse(this.properties.photo(x.photo)?.media ?? 'null')?.id; if (!media) return false;
+      try { mid = await this.sending(id, { type: 'image', text: x.text, meta }, () => this.wa.sendPhoto(chat, media, x.text)); s.markSent(mid, ts); break; }
+      catch (e) {
+        this.log('photo', e); const mine = this.tried(id).findLast(a => a.meta === meta);
+        if (e.retry) { await this.sleep(1500); await this.pull().catch(() => {}); return !!mine?.id; }          // unclear: look in the chat, and never send it twice
+        this.attempts.set(id, this.tried(id).filter(a => a !== mine)); if (again) return false;
+        await this.upload([x], chat, true);                                                        // WhatsApp may have dropped the uploaded copy
+      }
+    }
+    s.addMessage({ id: mid, chat: id, ts, received: Date.now(), who: 'assistant', type: 'image', text: x.text, status: 'sent', meta }); return true;
   }
 
   async patient(fn, tries = 3) {

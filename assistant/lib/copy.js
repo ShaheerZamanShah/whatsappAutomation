@@ -4,7 +4,7 @@ const KIND = 'whatsapp-assistant';
 
 export function pack({ store, properties, knowledge }) {
   const { phoneNumberId, phoneLabel, model, mode, ...settings } = store.settings;
-  return { kind: KIND, version: 1, saved: new Date().toISOString(), settings, properties: properties.all().map(({ id, updated, ...p }) => p), pages: knowledge.pages().map(p => ({ title: p.title, text: (p.sample ? '[SAMPLE]\n' : '') + p.text })) };
+  return { kind: KIND, version: 1, saved: new Date().toISOString(), settings, properties: properties.all().map(({ id, updated, ...p }) => p),       /* photos are only named here: the page adds them */ pages: knowledge.pages().map(p => ({ title: p.title, text: (p.sample ? '[SAMPLE]\n' : '') + p.text })) };
 }
 
 export function unpack(b, { store, properties, knowledge, cleanSettings }) {

@@ -1,8 +1,9 @@
 // Page 3: how the assistant talks, what it does, when it replies, what it knows, and the connections. Every change saves at once.
 import { st, h, api, toast, run, icon, ask, seg, flip, chips, field, pick, link, nice, many, me, urdu, clock } from './ui.js';
 import { thread } from './page-chats.js';
+import { addPhotos, loadPhotos, inCopy } from './photos.js';
 
-let tab = 'talk', maker = null;
+let tab = 'talk', maker = null, live = null;       // maker: whose key is being typed in. live: keeps the AI list up to date while it is on screen
 const cut = t => { t = t.replace(/\s+/g, ' ').trim(); return t.length > 110 ? t.slice(0, 109).replace(/\s\S*$/, '') + '…' : t; };
 export const TABS = { talk: n => `How ${n} talks`, does: n => `What ${n} does`, when: n => `When ${n} replies`, knows: n => `What ${n} knows`, connect: () => 'Connections' };
 
@@ -41,7 +42,7 @@ export function zara(go, setMode, sub) {
       card('Tone', null, tone),
       card('Length and language', null,
         swap('Length of replies', seg('Length', [['short', 'Short'], ['medium', 'Medium'], ['full', 'Full details']], s().length, set('length', show))),
-        swap('Language', pick([['same', 'Same as the customer'], ['English', 'Always English'], ['Roman Urdu', 'Always Roman Urdu'], ['Urdu script', 'Always اردو']], s().language, set('language', show), { 'aria-label': 'Language' }), st.S.provider === 'groq' ? 'Groq writes English and Roman Urdu well. Its Urdu script has small mistakes.' : null),
+        swap('Language', pick([['same', 'Same as the customer'], ['English', 'Always English'], ['Roman Urdu', 'Always Roman Urdu'], ['Urdu script', 'Always اردو']], s().language, set('language', show), { 'aria-label': 'Language' }), st.S.ais.find(a => a.state === 'now')?.id === 'groq' ? 'Groq writes English and Roman Urdu well. Its Urdu script has small mistakes.' : null),
         flip('Use an emoji now and then', s().emoji === 'few', v => set('emoji', show)(v ? 'few' : 'none'))),
       card('Names and greeting', null, h('div.grid2', {}, field('Your business', txt('businessName', {}, show)), field('The assistant’s name', txt('assistantName', {}, () => { show(); draw(); }))),
         field('First message of a chat starts with', txt('greeting', { placeholder: 'Leave empty for a natural greeting', dir: 'auto' }, show), `Example: Assalam o alaikum, ${s().businessName} mein khush aamdeed!`), flip(`Say “I’m ${n} from ${s().businessName}” in the first reply`, s().introduce, set('introduce', show), 'Used when the box above is empty.'))];
@@ -49,13 +50,14 @@ export function zara(go, setMode, sub) {
 
   /* ---------- what she does ---------- */
   const WAYS = { stay: 'Tell me, and keep chatting', quiet: 'Tell me, and go quiet', self: n => `${n} handles it alone` };
-  const CASES = [['request', 'Wants to visit, sell or list a property', 'After collecting the details below'], ['discount', 'Asks for a discount or last price'], ['unknown', 'Asks something you haven’t written down'], ['media', 'Asks for photos, videos or documents'], ['person', 'Wants a person or a call'], ['complaint', 'Complains or is upset']];
+  const CASES = [['request', 'Wants to visit, sell or list a property', 'After collecting the details below'], ['discount', 'Asks for a discount or last price'], ['unknown', 'Asks something you haven’t written down'], ['media', 'Asks for videos, documents or photos you haven’t added'], ['person', 'Wants a person or a call'], ['complaint', 'Complains or is upset']];
   function does() {
     const s = st.S.settings, n = me(), allowed = { unknown: 1, discount: 1, media: 1 };
     return [card('Showing properties', null,
       swap('Properties in one reply', seg('How many', [1, 2, 3, 4, 5].map(x => [x, String(x)]), s.perReply, set('perReply')), 'At most this many, best fit first.'),
-      swap('When someone only says “I want a house”', seg('First step', [['ask', 'Ask first'], ['show', 'Show a mix']], s.vague, set('vague'))),
-      flip('Offer the closest ones when nothing fits', s.closest, set('closest'), `${n} says clearly what is different.`), flip('Suggest a visit when they like a property', s.invite, set('invite'))),
+      swap('Photos of a property', seg('Photos at a time', [[0, 'None'], [2, '2'], [4, '4'], [6, '6'], [10, '10']], s.photos, set('photos')), 'Sent at a time when someone asks for photos or details. Each photo counts as one WhatsApp message.'),
+      swap('When someone only says “I want a house”', seg('First step', [['ask', 'Ask first'], ['show', 'Show a mix']], s.vague, set('vague')), `Ask first: ${n} asks which city they are looking in and what kind of property they want.`),
+      flip('Offer the closest ones when nothing fits', s.closest, set('closest'), `Nothing in the area they name? ${n} says so and offers what you have close by.`), flip('Suggest a visit when they like a property', s.invite, set('invite'))),
     card(`What ${n} may tell customers`, null, flip('Prices', s.sharePrice, set('sharePrice'), 'Off: your team tells the price.'), flip('Block, sector or street', s.shareBlock, set('shareBlock'), 'Off: only the society or area.'), flip('Reference numbers, such as JT-12', s.shareRef, set('shareRef'))),
     card('When you are needed', `Whatever you choose, ${n} still answers the rest of the message.`, CASES.map(([k, t, d]) => swap(t, pick(Object.entries(WAYS).filter(([w]) => w !== 'self' || allowed[k]).map(([w, l]) => [w, typeof l === 'function' ? l(n) : l]), s.handle[k], v => run(() => save({ handle: { [k]: v } }))(), { 'aria-label': t }), d))),
     collect(), rules()];
@@ -113,27 +115,51 @@ export function zara(go, setMode, sub) {
       if (fresh) title.focus();
     };
     load().catch(e => toast(e.message));
-    return [card('Your properties', `${n} searches this list for every message, and only says what is written there.`, h('div.line', {}, h('div.grow', {}, h('b', {}, `${many(P.n, 'property', 'properties')}, ${P.open} available`), P.sample > 0 && h('small', {}, `${P.sample} of them are made up`)), h('button.btn', { type: 'button', onclick: () => go('properties') }, 'Open Properties'))),
+    return [card('Your properties', `${n} searches this list for every message, and only says what is written there.`, h('div.line', {}, h('div.grow', {}, h('b', {}, `${many(P.n, 'property', 'properties')}, ${P.open} available`), h('small', {}, [many(P.photos, 'photo'), P.sample > 0 && `${P.sample} of them are made up`].filter(Boolean).join(', '))), h('button.btn', { type: 'button', onclick: () => go('properties') }, 'Open Properties'))),
       card('About your business', 'Office address, timings, commission, how a purchase works, common questions and their answers.', box)];
   }
 
   /* ---------- connections ---------- */
   function connect() {
-    const S = st.S, s = S.settings, groq = (maker ?? (S.aiOK ? S.provider : 'groq')) === 'groq', name = groq ? 'Groq' : 'Claude', picker = h('div');
-    const key = (id, label, saved, btn, fn) => { const i = h('input.inp', { type: 'password', id, autocomplete: 'off', spellcheck: 'false', placeholder: saved ? `Saved (${saved}). Paste a new one to replace it` : 'Paste the key here' }), err = h('p.err', { role: 'alert' }), b = h('button.btn.pri', {}, btn); return h('form.fld', { onsubmit: async e => { e.preventDefault(); err.textContent = ''; b.disabled = true; b.textContent = 'Checking…'; try { await fn(i.value); i.value = ''; } catch (x) { err.textContent = x.message; } b.disabled = false; b.textContent = btn; } }, h('label', { for: id }, label), h('div.row', {}, h('div.grow', {}, i), b), err); };
+    const S = st.S, s = S.settings, picker = h('div');
+    const key = (id, label, saved, btn, fn) => { const i = h('input.inp', { type: 'password', id, autocomplete: 'off', spellcheck: 'false', placeholder: saved ? `Saved ${saved}` : 'Paste the key here' }), err = h('p.err', { role: 'alert' }), b = h('button.btn.pri', {}, btn); return h('form.fld', { onsubmit: async e => { e.preventDefault(); err.textContent = ''; b.disabled = true; b.textContent = 'Checking…'; try { await fn(i.value); i.value = ''; } catch (x) { err.textContent = x.message; } b.disabled = false; b.textContent = btn; } }, h('label', { for: id }, label), h('div.row', {}, h('div.grow', {}, i), b), err); };
     const show = l => picker.replaceChildren(l.length ? h('div', {}, h('b', {}, 'Choose your number'), h('div.row', {}, l.map(n => h('button.btn', { type: 'button', onclick: run(async () => { await api('number', { id: n.id }); st.S = await api('state'); draw(); toast('Connected to ' + n.label); }) }, n.label + (n.name ? ` (${n.name})` : ''))))) : h('p.err', {}, 'The key works, but Kapso has no connected number yet. Connect your number in Kapso first, then press the button again.'));
     const steps = (list, done) => done ? h('details.steps', {}, h('summary', {}, 'How to get a key'), list) : list;
-    const models = S.models.filter(m => m.provider === (groq ? 'groq' : 'claude')), left = S.groqLeft;
-    return [card('This month', null, h('dl.use', {}, h('div', {}, h('dt', {}, 'Automatic replies sent'), h('dd', {}, `${S.month.sent.toLocaleString('en-US')} of ${s.monthlyLimit.toLocaleString('en-US')}`)), S.provider === 'groq' ? h('div', {}, h('dt', {}, 'Free AI requests left today'), h('dd', {}, left ? `${left.left} of ${left.most}` : 'Shown after a reply')) : h('div', {}, h('dt', {}, 'AI cost, about'), h('dd', {}, '$' + S.month.cost.toFixed(S.month.cost < 1 ? 3 : 2))), h('div', {}, h('dt', {}, 'WhatsApp last checked'), h('dd', {}, S.lastSync ? clock(S.lastSync) : 'Not yet')))),
-      card('The AI', S.aiOK ? null : 'Connect this first. You can then try the assistant on the right, without WhatsApp.', seg('Which AI', [['groq', 'Groq, free'], ['claude', 'Claude, paid']], groq ? 'groq' : 'claude', v => { maker = v; draw(); }),
-        steps(groq ? h('ol.do', {}, h('li', {}, 'Open ', link('https://console.groq.com/keys', 'console.groq.com/keys'), ' and sign in or create a free account.'), h('li', {}, 'Press Create API Key, give it any name, copy the key and paste it here. It starts with gsk_.')) : h('ol.do', {}, h('li', {}, 'Open ', link('https://platform.claude.com/', 'platform.claude.com'), ' and create an account.'), h('li', {}, 'Add $5 of credit under Billing. With the cheapest model that covers thousands of replies.'), h('li', {}, 'Open ', link('https://platform.claude.com/keys/api-keys', 'API keys'), ', create a key, copy it and paste it here.')), S.keys[groq ? 'groq' : 'claude']),
-        key('ck', name + ' API key', S.keys[groq ? 'groq' : 'claude'], 'Save and check', async k => { await api('ai', { provider: groq ? 'groq' : 'claude', key: k }); maker = null; st.S = await api('state'); draw(); toast(name + ' is connected.'); }),
-        models.some(m => m.ready) && models.length > 1 && swap('Model', pick(models.map(m => [m.id, `${m.name} (${m.note})`]), s.model, set('model'), { 'aria-label': 'Model' })),
-        h('p.hint', {}, groq ? 'The free plan gives about one or two replies a minute and 40 to 50 a day, then a simpler backup AI takes over. That suits testing. For many customers, use Claude or a paid Groq plan. The key is kept only where this program runs, and is never shown again.' : 'The key is kept only where this program runs, and is never shown again.' + (S.online ? '' : ' If you already signed in with “ant auth login”, leave the box empty and press the button.'))),
+    return [card('This month', null, h('dl.use', {}, h('div', {}, h('dt', {}, 'Automatic replies sent'), h('dd', {}, `${S.month.sent.toLocaleString('en-US')} of ${s.monthlyLimit.toLocaleString('en-US')}`)), (S.keys.claude || S.month.cost > 0) && h('div', {}, h('dt', {}, 'Claude cost, about'), h('dd', {}, '$' + S.month.cost.toFixed(S.month.cost < 1 ? 3 : 2))), h('div', {}, h('dt', {}, 'WhatsApp last checked'), h('dd', {}, S.lastSync ? clock(S.lastSync) : 'Not yet')))),
+      card('The AI', S.aiOK ? `${me()} uses the first one that is open. When its limit is used up, the next one takes over by itself, and she goes back when it opens again.` : 'Add at least one key. You can then try the assistant on the right, without WhatsApp.', makers(key, steps),
+        h('p.hint', {}, 'Keys are kept only where this program runs, and are never shown again.')),
       card('WhatsApp', s.phoneNumberId ? `Connected to ${s.phoneLabel}. You can keep using this number in the WhatsApp Business app.` : 'Your own number keeps working in the WhatsApp Business app on your phone.', h('details.steps', { open: !s.phoneNumberId }, h('summary', {}, 'How to connect a number'),
         h('ol.do', {}, h('li', {}, 'Use your number in the “WhatsApp Business” app for about a week. Turn off its Greeting and Away messages.'), h('li', {}, 'Open ', link('https://app.kapso.ai/', 'app.kapso.ai'), ' and create a free account.'), h('li', {}, 'Choose Connected numbers, Connect new number, then WhatsApp Business App.'), h('li', {}, 'Log in with Facebook, enter your number, and create a business portfolio if asked.'), h('li', {}, 'Scan the QR code with the camera inside the WhatsApp Business app and tap Connect.'), h('li', {}, 'In Kapso, open Integrations, API keys, create a key and paste it here.')), h('p.note', {}, 'If Meta wants an SMS code, or offers “a display name with a virtual number”, stop and go back. That path would not connect your own number.')),
         key('kk', 'Kapso API key', S.keys.kapso, 'Save and find my number', async k => { const r = await api('kapso', { key: k }); st.S = await api('state'); if (r.numbers.length === 1) { draw(); toast('Connected to ' + r.numbers[0].label); } else show(r.numbers); }), picker),
       moving(), S.online && card('This page', 'You stay signed in on this device for 30 days.', h('div.row', {}, h('button.btn', { type: 'button', onclick: run(async () => { await api('leave', {}); location.reload(); }) }, 'Sign out')))];
+  }
+
+  // The three AIs in the order they are used. Each opens to show how to get its key.
+  function makers(key, steps) {
+    const S = st.S, s = S.settings, NOTE = { gemini: 'Free', groq: 'Free', claude: 'Paid' };
+    const HOW = {
+      gemini: [['Open ', link('https://aistudio.google.com/apikey', 'aistudio.google.com/apikey'), ' and sign in with a Google account.'], ['Press Create API key, copy the key and paste it here.']],
+      groq: [['Open ', link('https://console.groq.com/keys', 'console.groq.com/keys'), ' and sign in or create a free account.'], ['Press Create API Key, give it any name, copy the key and paste it here. It starts with gsk_.']],
+      claude: [['Open ', link('https://platform.claude.com/', 'platform.claude.com'), ' and create an account.'], ['Add $5 of credit under Billing. With the cheapest model that covers thousands of replies.'], ['Open ', link('https://platform.claude.com/keys/api-keys', 'API keys'), ', create a key, copy it and paste it here. It starts with sk-ant-.']]
+    }, MORE = {
+      gemini: 'It stays free as long as billing is off for that Google project. On the free plan, Google may use the messages to improve its products.',
+      groq: 'The free plan covers about 40 to 50 replies a day, then a simpler Groq model takes over.',
+      claude: 'Paid per reply, and only used when the free ones can’t answer.' + (S.online ? '' : ' If you already signed in with “ant auth login”, leave the box empty and press the button.')
+    };
+    const says = a => a.state === 'off' ? 'No key yet' : a.state === 'now' ? 'Answers customers now' : a.state === 'next' ? 'Ready to take over' : a.state === 'full' ? `Limit used up, opens again about ${clock(a.opens)}` : a.text;
+    const open = maker ?? (S.aiOK ? '' : 'gemini'), marks = {};
+    const node = h('div.ais', {}, S.ais.map(({ id, name }, i) => {
+      const saved = S.keys[id], is = marks[id] = h('small.is'), done = async text => { maker = ''; st.S = await api('state'); draw(); toast(text); };
+      return h('details.ai', { open: open === id, ontoggle: e => { if (e.target.open) { maker = id; for (const d of node.children) if (d !== e.target) d.open = false; } else if (maker === id) maker = ''; } },
+        h('summary', {}, h('i', { 'aria-hidden': 'true' }, String(i + 1)), h('span.grow', {}, h('b', {}, name), h('small', {}, NOTE[id]), is), h('span.txt', {}, saved ? 'Change' : 'Add key')),
+        h('div.in', {}, steps(h('ol.do', {}, HOW[id].map(x => h('li', {}, ...x))), saved),
+          key('k-' + id, name + ' API key', saved, 'Save and check', async k => { await api('ai', { provider: id, key: k }); await done(name + ' is connected.'); }),
+          id === 'claude' && saved && h('div.line', {}, h('b.grow', {}, 'Model'), pick(S.models.map(m => [m.id, `${m.name} (${m.note})`]), s.model, set('model'), { 'aria-label': 'Claude model' })),
+          h('p.hint', {}, MORE[id]),
+          saved && h('button.txt.red', { type: 'button', onclick: run(async () => { if (!await ask(`Remove the ${name} key?`, [`${me()} stops using ${name}. You can add a key again at any time.`], 'Remove key', true)) return; await api('ai', { provider: id, remove: true }); await done(`${name} is removed.`); }) }, `Remove the ${name} key`)));
+    }));
+    live = () => { for (const a of st.S.ais) { const el = marks[a.id], text = says(a); if (el.textContent !== text || el.dataset.s !== a.state) { el.textContent = text; el.dataset.s = a.state; } } }; live();
+    return node;
   }
 
   // One file to keep safe, or to move everything to another computer or server.
@@ -141,22 +167,22 @@ export function zara(go, setMode, sub) {
     const file = h('input', { type: 'file', accept: '.json', hidden: true, onchange: run(async e => {
       const got = e.target.files[0]; e.target.value = ''; if (!got) return; let b; try { b = JSON.parse(await got.text()); } catch { throw new Error('This is not a copy made by the assistant.'); }
       if (!Array.isArray(b?.properties)) throw new Error('This is not a copy made by the assistant.');
-      if (!await ask('Load this copy?', [`It has ${many(b.properties.length, 'property', 'properties')} and ${many(b.pages?.length ?? 0, 'business page')}, saved on ${new Date(b.saved).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}.`, 'It replaces the properties, business pages and settings that are here now.'], 'Load copy', st.S.props.n > 0)) return;
-      const r = await api('copy', b); st.S = await api('state'); draw(); toast(`Loaded ${many(r.properties, 'property', 'properties')} and ${many(r.pages, 'business page')}.${r.left ? ` ${r.left} could not be read.` : ''}`);
+      if (!await ask('Load this copy?', [`It has ${many(b.properties.length, 'property', 'properties')} ${inCopy(b) ? many(inCopy(b), 'photo') + ' ' : ''}and ${many(b.pages?.length ?? 0, 'business page')}, saved on ${new Date(b.saved).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}.`, `It replaces the properties${st.S.props.photos ? `, their ${many(st.S.props.photos, 'photo')}` : ''}, business pages and settings that are here now.`], 'Load copy', st.S.props.n > 0)) return;
+      const r = await api('copy', { ...b, properties: b.properties.map(({ photos, ...p }) => p) }), n = inCopy(b) && await loadPhotos(b, (await api('properties')).list, (i, all) => toast(`Loading photo ${i} of ${all}. Keep this page open.`)); st.S = await api('state'); draw(); toast(`Loaded ${many(r.properties, 'property', 'properties')}${n ? `, ${many(n, 'photo')}` : ''} and ${many(r.pages, 'business page')}.${r.left ? ` ${r.left} could not be read.` : ''}`);
     }) });
-    return card('Move or keep a copy', 'One file with your properties, business pages and settings. Keys and chats are not in it. It includes your private notes, so don’t share it.', h('div.row', {}, h('button.btn', { type: 'button', onclick: run(async () => {
-      const b = await api('copy'), a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(b, null, 1)], { type: 'application/json' })), download: `assistant copy ${b.saved.slice(0, 10)}.json` }); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); toast('Saved in your Downloads folder.');
+    return card('Move or keep a copy', 'One file with your properties, photos, business pages and settings. Keys and chats are not in it. It includes your private notes, so don’t share it.', h('div.row', {}, h('button.btn', { type: 'button', onclick: run(async () => {
+      const b = await addPhotos(await api('copy'), (i, all) => toast(`Adding photo ${i} of ${all}…`)), a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(b, null, 1)], { type: 'application/json' })), download: `assistant copy ${b.saved.slice(0, 10)}.json` }); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); toast('Saved in your Downloads folder.');
     }) }, 'Save a copy'), h('button.btn', { type: 'button', onclick: () => file.click() }, 'Load a copy'), file));
   }
 
   const PANES = { talk, does, when, knows, connect };
   function draw() {
-    editing = null; const n = me();
+    editing = live = null; const n = me();
     nav.replaceChildren(...Object.entries(TABS).map(([k, t]) => h('button', { type: 'button', 'aria-current': k === tab && 'page', onclick: async () => { if (k === tab || !await leave()) return; tab = k; history.replaceState(null, '', '#zara/' + k); draw(); root.parentElement.scrollTop = 0; } }, t(n), k === 'connect' && (!st.S.aiOK || !st.S.settings.phoneNumberId) && h('i', { 'aria-label': 'Not finished' }))));
     pane.replaceChildren(...PANES[tab]().flat(9).filter(Boolean)); tryer.name();
   }
   root.append(h('h1.sr', {}, me()), nav, h('div.cols', {}, pane, tryer.node)); draw();
-  return { nodes: [h('div.scroll', {}, root)], update: tryer.update, leave: null, guard: leave };
+  return { nodes: [h('div.scroll', {}, root)], update: () => { live?.(); return tryer.update(); }, leave: null, guard: leave };
 }
 
 /* ---------- trying it out ---------- */

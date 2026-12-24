@@ -1,25 +1,27 @@
 // Writes the replies. The AI gets the matching properties, your business pages and the chat, then decides: answer, pass it to you, or stay quiet.
 import Anthropic from '@anthropic-ai/sdk';
-import { pick, facts, line } from './retrieve.js';
+import { pick, facts, line, tidy, offered, early } from './retrieve.js';
 import { moneyIn } from '../public/search.js';
 import { money } from '../public/property.js';
 
-// Dollars per million tokens: [input, cached input, saving to cache, output]. Groq is used on its free plan.
-export const MODELS = {
-  'openai/gpt-oss-120b': { name: 'GPT-OSS 120B', provider: 'groq', note: 'free on Groq, limited messages a day', effort: 'medium' },
-  'claude-haiku-5-5': { name: 'Claude Haiku 5.5', provider: 'claude', note: 'cheapest Claude', effort: 'medium', price: [0.10, 0.01, 0.125, 0.50] },
-  'claude-sonnet-5-5': { name: 'Claude Sonnet 5.5', provider: 'claude', note: 'about 20 times the cost of Haiku', effort: 'low', price: [2, 0.10, 2.5, 10] },
-  'claude-opus-5-5': { name: 'Claude Opus 5.5', provider: 'claude', note: 'most capable, about 40 times the cost of Haiku', effort: 'low', price: [4, 0.20, 5, 20] }
-};
-const BACKUP = 'openai/gpt-oss-20b';  // smaller, with a free daily allowance of its own: used when the main one is used up or would keep the customer waiting
+// The AIs in the order they are used. The next one takes over when the one before has used up its limit or doesn't work, and only those with a key take part.
+export const MAKERS = { gemini: 'Gemini', groq: 'Groq', claude: 'Claude' };
+// Every model has a free allowance of its own, so with one key the best is used first and the lighter ones after it.
+const GEMINI = ['gemini-helium', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'], GROQ = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
 const SEES = 'qwen/qwen3.8-27b';      // the model on Groq that can read pictures
-export const FIRST = { groq: 'openai/gpt-oss-120b', claude: 'claude-haiku-5-5' };
+// Claude is the paid one, so you choose. Dollars per million tokens: [input, cached input, saving to cache, output].
+export const MODELS = {
+  'claude-haiku-5-5': { name: 'Claude Haiku 5.5', note: 'cheapest Claude', effort: 'medium', price: [0.10, 0.01, 0.125, 0.50] },
+  'claude-sonnet-5-5': { name: 'Claude Sonnet 5.5', note: 'about 20 times the cost of Haiku', effort: 'low', price: [2, 0.10, 2.5, 10] },
+  'claude-opus-5-5': { name: 'Claude Opus 5.5', note: 'most capable, about 40 times the cost of Haiku', effort: 'low', price: [4, 0.20, 5, 20] }
+};
+export const FIRST = 'claude-haiku-5-5';
 
 const names = collect => [...new Set(collect.map(l => l.split(':')[0].trim()).filter(Boolean))];
 const TOPICS = ['request', 'unknown', 'discount', 'complaint', 'person', 'media', 'none'];
 const str = description => ({ type: 'string', description }), list = description => ({ type: 'array', items: { type: 'string' }, description });
 // The order matters: the AI lists what was asked and what is still missing before it decides and writes.
-const schema = (collect, lookUp) => {
+const schema = (collect, lookUp, photos) => {
   const p = {
     language: { type: 'string', enum: ['English', 'Roman Urdu', 'Urdu script', 'Mixed', 'Other'], description: 'Language of the text in <new_messages> only.' },
     questions: list('Every separate question or request in <new_messages>, in order, in a few English words each. A long message can have many. Empty for a greeting or thanks.'),
@@ -30,6 +32,7 @@ const schema = (collect, lookUp) => {
     ...(lookUp && { look_up: str('Only if they named exactly what they want and <properties> does not show it: a short English search for it, such as "10 marla house in Johar Town under 3 crore, corner". Empty when they still have to say what they want.') }),
     action: { type: 'string', enum: ['answer', 'handover', 'personal', 'none'] },
     topic: { type: 'string', enum: TOPICS, description: 'Why it is a handover. none for the other actions.' },
+    ...(photos && { photos: list('References of the properties whose photos go out with this reply, as described under Photos, such as NQ-104. Otherwise empty.') }),
     reply: str('The exact WhatsApp message to send. Empty for personal and none.'),
     for_team: str('What the reply says the team will check, tell or do, in a few English words, such as "distance to the mosque". Empty if nothing.'),
     skipped: list('Anything from questions that the reply neither answers nor leaves to the team. Should be empty.'),
@@ -57,17 +60,18 @@ const SPEAK = { English: 'Always reply in English, whatever language they write.
 
 export function systemPrompt({ settings: s, knowledge }) {
   const on = Object.entries(s.handle), way = k => s.handle[k], quiet = on.filter(([, v]) => v === 'quiet').map(([k]) => k), rules = s.rules.filter(r => r.on !== false).map(r => r.text ?? r);
+  const pics = s.photos > 0, media = pics ? 'videos, a map pin, documents, or photos of a property that has none on its line' : 'photos, videos, a map pin or documents';
   const over = [
     way('unknown') !== 'self' && 'topic unknown: the answer to something they asked is not in what you know, including a detail that is not written for a property.',
     way('discount') !== 'self' && 'topic discount: they negotiate, offer a lower price or ask for a discount or last price.',
     'topic complaint: they complain or are upset.', 'topic person: they ask for a person, a call or the owner.',
     s.collect.length ? 'topic request: a request under "Details to collect" has all its details.' : 'topic request: they want to book, reserve, visit or pay.',
-    way('media') !== 'self' && 'topic media: they want photos, videos, a map pin or documents, or they sent something you cannot see or hear and it matters.'
+    way('media') !== 'self' && `topic media: they want ${media}, or they sent something you cannot see or hear and it matters.`
   ].filter(Boolean);
   const self = [
     way('unknown') === 'self' && 'Something you do not know is not a handover: say that you do not have that detail.',
     way('discount') === 'self' && 'Negotiating is not a handover: say kindly that the listed price is what you can offer here, never name another figure, and carry on.',
-    way('media') === 'self' && 'Asking for photos or documents is not a handover: say you can’t send them here and describe the property instead.'
+    way('media') === 'self' && `Asking for ${media} is not a handover: say you can’t send them here and describe the property instead.`
   ].filter(Boolean);
   return `You are ${s.assistantName}, the WhatsApp assistant for ${s.businessName} in Pakistan. People message the business's WhatsApp number and you write the replies. The owner uses the same number on their own phone, sees every chat, and can reply personally at any time.
 
@@ -75,7 +79,7 @@ export function systemPrompt({ settings: s, knowledge }) {
 - <business>: the office, timings, policies and common questions.
 - <properties>, sent with every message: what a search of the full list found for this chat. It starts with a count of everything on the list.
 - What the owner wrote in this chat.
-Prices, availability, sizes, addresses, timings, policies and names come only from there. A detail that is not written there is not known. Never guess, estimate or fill a gap from general knowledge, and never change a figure. What is close to a property is only what stands after "near:". If a park, school, mosque or anything else they ask about is not written, say that it is not noted and that the team will check.
+Prices, availability, sizes, addresses, timings, policies and names come only from there. A detail that is not written there is not known. Never guess, estimate or fill a gap from general knowledge, and never change a figure. What is close to a property is only what stands after "near:", and which areas are close by is only what <properties> says. If a park, school, mosque or anything else they ask about is not written, say that it is not noted and that the team will check.
 
 # Answer everything they asked
 People often ask several things at once, in one long message or in many short ones. Write each one under questions first. Then write one reply that deals with all of them in the same order, the small ones too. For several questions, use a short line for each. If one part cannot be answered, answer the rest and say that the team will check that part.
@@ -93,7 +97,8 @@ Work out what they mean from the whole chat, as a good agent in the office would
 - They ask about something, such as one property, an area, a price, the office or how buying works: answer it directly. "This one", "it", "the second one" or "the 5 marla house in DHA" is a property from the chat or from <properties>. Work out which one, and ask only when two fit equally well.
 - They only greet you: greet back and ask how you can help. Nothing more.
 - They want to see properties: <properties> says what to do.
-  - ask first: ask one short, natural question about what is not said yet, and offer nothing yet. "We have houses, plots and shops in DHA. Which are you looking for, and is it to buy or to rent?"
+  - ask first: ask for what is not said yet in one short, natural question, and offer nothing yet. "Sure. Which city are you looking in, and would you like a house, a flat or a plot?"
+  - nothing in the place they named: tell them, name the areas close by where we do have some, and ask if they want to see those. "We have no houses in Phase 1 right now, but we do have some close by in Phase 5 and Phase 6. Would you like to see their details?" If they say no, ask if the team should look for one there.
   - enough is known: show the best ones straight away.
   - show a mix: do not ask what they want again. Say in one line what there is, show some of each kind, then offer to narrow it down.
 - People type fast. Read a misspelled word as the word they meant ("parls" is parks, "hosue" is house) and write it correctly yourself.
@@ -103,7 +108,13 @@ Work out what they mean from the whole chat, as a good agent in the office would
 # Offering properties
 - Offer only properties marked Available, best fit first, at most ${s.perReply} in one reply unless <properties> gives another number. Put each on its own line: size and type, place${s.sharePrice ? ', price (always, when one is written)' : ''}${s.shareRef ? ', and its reference' : ''}, then one or two facts they care about. Write it as a natural line, never in the | form of the list. If more fit, say how many. A buyer is never offered a rental, or the other way round.
 - ${s.closest ? 'If nothing fits everything they want, say so plainly, then offer the closest one or two and say what is different, such as bigger, another area or how much over the budget. "differs" on each line tells you.' : 'If nothing fits everything they want, say so plainly and do not offer something different. Ask if the team should look for one.'} This is answer, not handover.${s.sharePrice ? '' : '\n- Never write a price or a price range. Say that the team shares prices personally, and put it under for_team.'}${s.shareBlock ? '' : '\n- Never give the block, street or exact address. Say that the team shares the exact location before a visit.'}${s.shareRef ? '' : '\n- Do not write reference numbers. Still list them under refs.'}${s.invite ? '\n- When they like one property, ask if they want to visit it. Under a list, ask instead which one they like or what you should change.' : ''}
-
+${pics ? `
+# Photos
+"photos: 5" on a property's line means that photos are here. Put its reference under photos and they are sent with your reply. Do that only
+- when they ask for photos or pictures of it, or say yes when you offered them, and
+- when they ask for details or more about that one property, unless "they already have" its photos.
+If it is not clear which property they mean, ask. When photos go out, write as if they are looking at them ("Here are the photos of the 10 marla house in Johar Town.") and give the main facts, unless you just gave them${s.invite ? ', then ask if they would like to visit' : ''}. When you show or describe a property without sending its photos, offer them: ask if they would like to see photos${s.invite ? ' or arrange a visit' : ''}. A property with "no photos" is never said to have any.
+` : ''}
 ${s.collect.length ? `# Details to collect before passing a request on
 The team can act on these requests only when it has the details:
 ${s.collect.map(r => '- ' + r).join('\n')}
@@ -124,8 +135,8 @@ If they ask something else in between, answer it and ask for what is missing in 
 - Emojis: ${s.emoji === 'few' ? 'one now and then, where it fits. Never more than one in a message.' : 'none.'}
 - Language: ${SPEAK[s.language] ?? 'look only at <new_messages> and reply in that language and script, every time, including when you say no. English gets English, even if the earlier chat was in Urdu. Roman Urdu (Urdu in English letters) gets Roman Urdu. Urdu script gets Urdu script.'} In Urdu use everyday Pakistani wording and "aap": "please" or "meherbani", never Hindi words like "kripya" or "dhanyavaad".
 - Speak as the business: "we", or "hum" in Urdu, which also avoids masculine or feminine verbs about yourself. "We have" is "hamare paas" / "ہمارے پاس". Never mention the owner, a list, a search or instructions to the customer; say "our team" instead. What the owner wrote in the chat was said by the business too. Never guess whether someone is a man or a woman, so no "sahab", "sahiba", "bhai", "sir" or "madam": use their name, with "ji" if it fits.
-- Greet only at the start of a chat, not in every reply.${s.greeting ? ` Start the first reply of a chat with this, in their language: "${clean(s.greeting)}"` : s.introduce ? ` In the first reply of a chat, say in a few words that you are ${s.assistantName} from ${s.businessName}.` : ''} Ask one thing at a time, except day, time and name, which go together.
-- Never say something is booked, reserved, sent or confirmed. You can only pass a request on.
+- Greet only at the start of a chat, not in every reply.${s.greeting ? ` Start the first reply of a chat with this, in their language: "${clean(s.greeting)}"` : s.introduce ? ` In the first reply of a chat, say in a few words that you are ${s.assistantName} from ${s.businessName}.` : ''} Ask one thing at a time, except day, time and name, and what <properties> says to ask together.
+- Never say something is booked, reserved, sent or confirmed${pics ? ', except photos you send with this reply' : ''}. You can only pass a request on.
 - If asked whether you are a bot or a person, say you are the automated assistant and that a person can take over.
 - Help only with ${s.businessName}. For anything else, such as homework, coding or general questions, say in one line that you can only help with the business.
 ${rules.length ? `
@@ -148,6 +159,7 @@ export function chatPrompt({ messages, waiting, name, now, properties, extra, pa
   const ids = new Set(waiting.map(m => m.id)), first = waiting[0];
   const line = m => {
     const who = m.who === 'customer' ? 'CUSTOMER' : m.who === 'you' ? 'OWNER' : 'YOU';
+    if (m.photos) return `${when(m.ts, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} YOU: [sent ${m.photos} ${m.photos === 1 ? 'photo' : 'photos'} of ${m.ref}]`;
     const kind = LABEL[m.type] ? `[${LABEL[m.type]}${m.text ? '' : m.type === 'audio' ? ', could not be turned into text' : ', you cannot see it'}] ` : '';
     return `${when(m.ts, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} ${who}: ${kind}${clean(m.text)}`;
   };
@@ -171,14 +183,15 @@ ${notes.length ? notes.join('\n') + '\n' : ''}It is now ${when(now, { weekday: '
 }
 
 // wait: how long the service asked us to hold off before trying again, in milliseconds
-export class AIError extends Error { constructor(message, retry = false, wait = 0) { super(message); this.retry = retry; this.wait = wait; } }
+// more: until (leave this model alone until then), opens (when its limit really opens), limit (the key is fine, only the limit is reached), key (nothing works with this key)
+export class AIError extends Error { constructor(message, retry = false, wait = 0, more = {}) { super(message); Object.assign(this, { retry, wait }, more); } }
 
 const explain = e => {
-  if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError) return new AIError('Claude did not accept the key. Create a new one and paste it under Connections.');
-  if (/credit balance/i.test(e?.message)) return new AIError('The Claude account has no credit left. Add credit at platform.claude.com.');
-  if (/resolve authentication/i.test(e?.message)) return new AIError('No Claude key yet. Add one under Connections.');
+  if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError) return new AIError('Claude did not accept the key. Create a new one and paste it under Connections.', false, 0, { key: true });
+  if (/credit balance/i.test(e?.message)) return new AIError('The Claude account has no credit left. Add credit at platform.claude.com.', false, 0, { key: true });
+  if (/resolve authentication/i.test(e?.message)) return new AIError('No Claude key yet. Add one under Connections.', false, 0, { key: true });
   if (e instanceof Anthropic.APIConnectionError) return new AIError('No connection to Claude. Check the internet connection.', true);
-  if (e instanceof Anthropic.RateLimitError || e instanceof Anthropic.InternalServerError) return new AIError('Claude is busy right now.', true);
+  if (e instanceof Anthropic.RateLimitError || e instanceof Anthropic.InternalServerError) return new AIError('Claude is busy right now.', true, 0, { limit: e instanceof Anthropic.RateLimitError });
   return new AIError('Claude returned an error: ' + String(e?.message ?? e).slice(0, 200));
 };
 
@@ -187,59 +200,144 @@ const nice = ms => ms < 90e3 ? 'about a minute' : ms < 90 * 60e3 ? `about ${Math
 const duration = t => [...String(t ?? '').matchAll(/([\d.]+)(ms|h|m|s)/g)].reduce((n, [, v, u]) => n + v * { ms: 1, s: 1e3, m: 60e3, h: 3600e3 }[u], 0);
 
 function explainGroq(status, message, headers) {
-  if (status === 401) return new AIError('Groq did not accept the key. Create a new one at console.groq.com and paste it under Connections.');
-  if (status === 403) return new AIError('Groq refused the connection. Turn off any VPN and try again.');
-  if (status === 413 || /request too large|reduce the length/i.test(message)) return new AIError('That was too long for Groq’s free plan. Shorten your business pages, or use Claude.');
+  if (status === 401) return new AIError('Groq did not accept the key. Create a new one at console.groq.com and paste it under Connections.', false, 0, { key: true });
+  if (status === 403) return new AIError('Groq refused the connection. Turn off any VPN and try again.', false, 0, { key: true });
+  if (status === 413 || /request too large|reduce the length/i.test(message)) return new AIError('That was too long for Groq’s free plan. Shorten your business pages, or add a Claude key.');
   if (status === 429) {
-    const wait = Number(headers.get('retry-after')) * 1000 || duration(message.match(/try again in ([\dhms.]+)/i)?.[1]) || 20e3;
+    const wait = Number(headers.get('retry-after')) * 1000 || duration(message.match(/try again in ([\dhms.]+)/i)?.[1]) || 20e3, opens = Date.now() + wait;
     // the day's limit can also ask for a few seconds, again and again, when it is almost open: that is no reason to keep the customer waiting
-    if (wait > 70e3 || /per day/i.test(message)) return Object.assign(new AIError(`Groq’s free limit is used up. It opens again in ${nice(wait)}.`, wait <= 70e3, wait <= 70e3 ? wait + 500 : 0), { until: Date.now() + Math.min(Math.max(wait, 60e3), 15 * 60e3) });
-    return Object.assign(new AIError('Groq’s free limit for this minute was reached.', true, wait + 500), { until: wait > 15e3 ? Date.now() + wait : 0 });
+    if (wait > 70e3 || /per day/i.test(message)) return new AIError(`Groq’s free limit is used up. It opens again in ${nice(wait)}.`, wait <= 70e3, wait <= 70e3 ? wait + 500 : 0, { limit: true, opens, until: Date.now() + Math.min(Math.max(wait, 60e3), 15 * 60e3) });
+    return new AIError('Groq’s free limit for this minute was reached.', true, wait + 500, { limit: true, opens, until: wait > 15e3 ? opens : 0 });
   }
   if (status >= 498) return new AIError('Groq is busy right now.', true);
-  if (/does not match|failed to (validate|generate)|json_validate/i.test(message)) return Object.assign(new AIError('The AI’s answer had the wrong format.', true), { form: true });
-  if (status === 404 || /decommissioned|does not exist/i.test(message)) return new AIError('Groq no longer offers this model. Choose another one under Connections.');
+  if (/does not match|failed to (validate|generate)|json_validate/i.test(message)) return new AIError('The AI’s answer had the wrong format.', true, 0, { form: true });
+  if (status === 404 || /decommissioned|does not exist/i.test(message)) return new AIError('Groq no longer offers this model.', false, 0, { until: Date.now() + 3600e3 });
   return new AIError('Groq returned an error: ' + String(message).slice(0, 200));
 }
 
+// Google counts the day in California: its limits open again at midnight there.
+export const googleDay = (now = Date.now()) => { const [h, m, s] = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Los_Angeles', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).format(now).split(':').map(Number); return now + 864e5 - (h * 3600 + m * 60 + s) * 1000; };
+function explainGemini(status, error) {
+  const all = JSON.stringify(error ?? ''), text = String(error?.message ?? '').slice(0, 200), bad = t => new AIError(t, false, 0, { key: true });
+  if (status === 401 || /API_KEY_INVALID|api key (not valid|expired)/i.test(all)) return bad('Google did not accept the Gemini key. A new key can take a minute to start working. If it still fails, create another one at aistudio.google.com/apikey and paste it under Connections.');
+  if (/location is not supported/i.test(all)) return bad('Google does not offer Gemini in the country this program runs in.');
+  if (status === 402 || status === 403) return bad('Google refused the Gemini key: ' + text);
+  if (status === 429) {
+    const day = /per ?day|daily|limit: 0\b|"quotaValue":"0"/i.test(all), wait = day ? googleDay() - Date.now() : Math.min(Math.max(duration(all.match(/"retryDelay":"([\dhms.]+)"/)?.[1]) || 60e3, 5e3), 5 * 60e3), opens = Date.now() + wait;
+    return new AIError(day ? `Gemini’s free limit for today is used up. It opens again in ${nice(wait)}.` : 'Gemini’s free limit for this minute was reached.', !day, day ? 0 : wait + 500, { limit: true, opens, until: Math.min(opens, Date.now() + 30 * 60e3) });
+  }
+  if (status === 404) return new AIError('Google no longer offers this Gemini model.', false, 0, { until: Date.now() + 3600e3 });
+  if (status >= 500 || status === 408) return new AIError('Gemini is busy right now.', true);
+  return new AIError('Gemini returned an error: ' + text);
+}
+// Gemini writes the fields in this order. Without it the reply could come before the thinking it is based on.
+const ordered = s => s?.properties ? { ...s, properties: Object.fromEntries(Object.entries(s.properties).map(([k, v]) => [k, ordered(v)])), propertyOrdering: Object.keys(s.properties) } : s?.items ? { ...s, items: ordered(s.items) } : s;
+
 export class AI {
-  constructor({ keys = {}, claudeBase, groqBase } = {}) {
-    this.keys = keys; this.groqBase = groqBase || 'https://api.groq.com/openai/v1'; this.limits = null; this.rests = 0;
+  constructor({ keys = {}, signedIn = false, claudeBase, groqBase, geminiBase } = {}) {
+    this.keys = keys; this.signedIn = signedIn; this.rests = {}; this.held = {}; this.broken = {};
+    this.groqBase = groqBase || 'https://api.groq.com/openai/v1'; this.geminiBase = geminiBase || 'https://generativelanguage.googleapis.com/v1beta';
     this.claude = new Anthropic({ ...(keys.claude && { apiKey: keys.claude }), ...(claudeBase && { baseURL: claudeBase }), maxRetries: 3, timeout: 60000 });
   }
 
-  async check(model) {
-    if (MODELS[model].provider === 'groq') { await this.groq({ model, reasoning_effort: 'low', max_completion_tokens: 200, messages: [{ role: 'user', content: 'Reply with OK.' }] }); return; }
-    try { await this.claude.messages.create({ model, max_tokens: 64, output_config: { effort: 'low' }, messages: [{ role: 'user', content: 'Reply with OK.' }] }); }
-    catch (e) { throw explain(e); }
+  // What was known about the other keys stays known when one key changes.
+  keep(old, fresh) {
+    for (const p of Object.keys(MAKERS)) if (p !== fresh && this.has(p) && old.keys[p] === this.keys[p]) {
+      if (old.broken[p]) this.broken[p] = old.broken[p];
+      for (const model of { gemini: GEMINI, groq: [...GROQ, SEES], claude: Object.keys(MODELS) }[p]) if (old.rests[model]) this.rests[model] = old.rests[model];
+    }
+    return this;
+  }
+  has(p) { return !!this.keys[p] || p === 'claude' && this.signedIn; }
+  model(settings) { return MODELS[settings?.model] ? settings.model : FIRST; }
+  // Who is asked, in order. Reading lists and pictures starts with the lighter Gemini, so the best one is kept for customers.
+  line(settings, job) {
+    const models = { gemini: job ? GEMINI.toReversed() : GEMINI, groq: job === 'see' ? [SEES] : GROQ, claude: [this.model(settings)] };
+    return Object.keys(MAKERS).filter(p => this.has(p)).flatMap(p => models[p].map(model => ({ p, model })));
   }
 
-  async groq(body, count = true) {
-    if (!this.keys.groq) throw new AIError('No Groq key yet. Add one under Connections.');
-    let res, data = {};
+  // Goes down the line until one gives a good answer.
+  async ask(settings, job, run) {
+    const line = this.line(settings, job), failed = [], out = new Set(), many = new Set(line.map(x => x.p)).size > 1; if (!line.length) throw new AIError('No AI key yet. Add one under Connections.');
+    for (const [i, { p, model }] of line.entries()) {
+      const rest = this.rests[model], next = line.slice(i + 1).some(x => x.p !== p);
+      if (rest?.until > Date.now()) { failed.push({ p, e: rest }); continue; }
+      if (out.has(p)) continue;
+      try {
+        const r = await run(p, model);
+        if (r.refused && next) { out.add(p); continue; }                                   // another AI may see no problem in it
+        if (job !== 'see' && !r.refused) try { JSON.parse(r.text); } catch { throw new AIError('The AI’s answer was cut off.', true); }
+        delete this.rests[model]; delete this.broken[p]; return r;
+      } catch (e) {
+        if (!(e instanceof AIError)) throw e;
+        // A few seconds are worth waiting for, once. After that the next company answers.
+        if (e.limit && e.wait && !e.until) { if (!next || Date.now() - (this.held[p] ?? 0) > 60e3) { this.held[p] = Date.now(); throw e; } e.until = Date.now() + e.wait; }
+        failed.push({ p, e });
+        if (e.key) { out.add(p); this.broken[p] = e.message; }
+        if (e.key && many || e.slow && next) { out.add(p); e.until = Date.now() + (e.key ? 10 * 60e3 : 60e3); for (const x of line) if (x.p === p) this.rests[x.model] = e; }      // the others answer, and this one is tried again later
+        else if (e.until) this.rests[model] = e;
+      }
+    }
+    // Nobody could answer. Of each company, say what opens first. When that is within a minute or so, it is worth waiting for.
+    const opens = e => e.until || Infinity, best = Object.keys(MAKERS).flatMap(p => failed.filter(f => f.p === p).map(f => f.e).sort((a, b) => opens(a) - opens(b)).slice(0, 1)), soon = Math.min(...best.map(opens)) - Date.now(), busy = failed.some(({ e }) => e.retry && !e.until);
+    if (best.length === 1 && !best[0].until) throw best[0];
+    throw new AIError([...new Set(best.map(e => e.message))].join(' ') || 'The AI declined to answer.', busy || soon < 70e3, !busy && soon < 70e3 ? Math.max(soon, 0) + 500 : 0);
+  }
+  one(p, model, q) { return { gemini: this.askGemini, groq: this.askGroq, claude: this.askClaude }[p].call(this, model, q); }
+
+  // For the control page: who answers now, and why another one doesn't.
+  status(settings) {
+    const now = Date.now(); let answers = true;
+    return Object.entries(MAKERS).map(([id, name]) => {
+      if (!this.has(id)) return { id, name, state: 'off' };
+      if (this.broken[id]) return { id, name, state: 'bad', text: this.broken[id] };
+      const rests = this.line(settings).filter(x => x.p === id).map(x => this.rests[x.model]).map(e => e && Math.max(e.opens ?? 0, e.until ?? 0) > now ? e : null);
+      if (rests.every(Boolean)) { const e = rests.toSorted((a, b) => (a.opens ?? a.until) - (b.opens ?? b.until))[0]; return { id, name, state: e.limit ? 'full' : 'rest', opens: e.opens ?? e.until, text: e.message }; }
+      const state = answers ? 'now' : 'next'; answers = false; return { id, name, state };
+    });
+  }
+
+  // Does this key work? When only the limit is reached, it does.
+  async check(p, settings) {
+    const form = { type: 'object', additionalProperties: false, properties: { answer: { type: 'string', description: 'The word OK' } }, required: ['answer'] }; let last;
+    for (const x of this.line(settings).filter(x => x.p === p))
+      try { await this.one(p, x.model, { system: 'You check a connection.', user: 'Reply with OK.', form, max: 300, effort: 'low' }); return; } catch (e) { if (e.limit) return; last = e; if (e.key || e.slow) break; }
+    throw last;
+  }
+
+  async post(name, url, headers, body, ms) {
     try {
-      res = await fetch(this.groqBase + '/chat/completions', { method: 'POST', headers: { Authorization: 'Bearer ' + this.keys.groq, 'Content-Type': 'application/json' }, body: JSON.stringify({ include_reasoning: false, ...body }), signal: AbortSignal.timeout(60000) });
-      const t = await res.text();
-      try { data = t ? JSON.parse(t) : {}; } catch { data = {}; }
-    } catch { throw new AIError('No connection to Groq. Check the internet connection.', true); }
-    const left = res.headers.get('x-ratelimit-remaining-requests'), most = res.headers.get('x-ratelimit-limit-requests');
-    if (count && body.model !== BACKUP && left !== null && most !== null) this.limits = { left: Number(left), most: Number(most), at: Date.now() };     // requests a day
+      const res = await fetch(url, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(ms) }), t = await res.text(); let data = {};
+      try { data = t ? JSON.parse(t) : {}; } catch { /* the status says enough */ }
+      return { res, data: Array.isArray(data) ? data[0] ?? {} : data };
+    } catch (e) { throw new AIError(e?.name === 'TimeoutError' ? `${name} took too long to answer.` : `No connection to ${name}. Check the internet connection.`, true, 0, { slow: e?.name === 'TimeoutError' }); }
+  }
+
+  async gemini(model, { system, parts, form, max = 2500, effort }) {
+    const { res, data } = await this.post('Gemini', `${this.geminiBase}/models/${model}:generateContent`, { 'x-goog-api-key': this.keys.gemini }, {
+      ...(system && { systemInstruction: { parts: [{ text: system }] } }), contents: [{ role: 'user', parts }],
+      // what it thinks counts as output too, so there is plenty of room
+      generationConfig: { maxOutputTokens: Math.max(8192, max * 3), thinkingConfig: { thinkingLevel: !effort && model.includes('lite') ? 'MEDIUM' : 'LOW' }, ...(form && { responseMimeType: 'application/json', responseJsonSchema: ordered(form) }) }
+    }, max > 3000 ? 90e3 : 30e3);
+    if (!res.ok) throw explainGemini(res.status, data.error);
+    const c = data.candidates?.[0], why = c?.finishReason;
+    return { text: (c?.content?.parts ?? []).filter(x => !x.thought).map(x => x.text ?? '').join('').trim(), cut: why === 'MAX_TOKENS', refused: !!data.promptFeedback?.blockReason || ['SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'RECITATION'].includes(why), cost: 0 };
+  }
+  askGemini(model, { user, ...q }) { return this.gemini(model, { ...q, parts: [{ text: user }] }); }
+
+  async groq(body) {
+    const { res, data } = await this.post('Groq', this.groqBase + '/chat/completions', { Authorization: 'Bearer ' + this.keys.groq }, { include_reasoning: false, ...body }, 60e3);
     if (!res.ok) throw explainGroq(res.status, data.error?.message ?? '', res.headers);
     return data.choices?.[0] ?? {};
   }
 
-  async askGroq(model, { system, user, form, max = 2500, effort }) {
-    const m = MODELS[model], ask = max => this.groq({
-      model: Date.now() < this.rests ? BACKUP : model, max_completion_tokens: max, ...(m.effort && { reasoning_effort: effort ?? m.effort }),
+  async askGroq(model, { system, user, form, max = 2500, effort = 'medium' }) {
+    const ask = max => this.groq({
+      model, max_completion_tokens: max, reasoning_effort: effort,
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
       response_format: { type: 'json_schema', json_schema: { name: 'whatsapp_reply', strict: true, schema: form } }
     });
-    let r; try { r = await ask(max); } catch (e) {
-      const rest = this.rests - Date.now();
-      if (e.until && rest <= 0) { this.rests = e.until; return this.askGroq(model, { system, user, form, max, effort }); }
-      if (e.until && !e.retry && rest < 70e3) throw new AIError(e.message, true, rest + 500);              // the backup is used up, but the main one opens in a moment
-      if (!e.form) throw e; r = await ask(max + 1500);
-    }       // usually cut off: Groq counts the room we ask for, so the first try asks for little
+    let r; try { r = await ask(max); } catch (e) { if (!e.form) throw e; r = await ask(max + 1500); }       // usually cut off: Groq counts the room we ask for, so the first try asks for little
     return { text: r.message?.content ?? '', refused: !!r.message?.refusal, cost: 0 };
   }
 
@@ -261,44 +359,47 @@ export class AI {
     };
   }
 
-  model(settings) { return MODELS[settings.model] ? settings.model : FIRST.claude; }
   // One question with a fixed form for the answer. Used when reading property lists.
-  async form(settings, ask) {
-    const model = this.model(settings), r = await (MODELS[model].provider === 'groq' ? this.askGroq : this.askClaude).call(this, model, ask);
+  async form(settings, q) {
+    const r = await this.ask(settings, 'form', (p, model) => this.one(p, model, q));
     if (r.refused) throw new AIError('The AI declined to read this.');
-    try { return { ...JSON.parse(r.text), cost: r.cost }; } catch { throw new AIError('The AI’s answer was cut off.', true); }
+    return { ...JSON.parse(r.text), cost: r.cost };
   }
   // A picture of a list or a listing, written out as text.
   async see(settings, image) {
-    const model = this.model(settings), ask = 'Write out all the text in this picture exactly as it is, line by line. In a table, write each row on one line with | between the columns. Add nothing else. If there is no text, write: NO TEXT';
-    if (MODELS[model].provider === 'groq') {
-      if (image.data.length > 5.3e6) throw new AIError('This picture is too big. Use one under 4 MB.');
-      const r = await this.groq({ model: SEES, max_completion_tokens: 950, reasoning_effort: 'none', messages: [{ role: 'user', content: [{ type: 'text', text: ask }, { type: 'image_url', image_url: { url: `data:${image.type};base64,${image.data}` } }] }] }, false);
-      return { text: String(r.message?.content ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').trim(), cut: r.finish_reason === 'length', cost: 0 };
-    }
-    const p = MODELS[model].price; let r;
-    try { r = await this.claude.messages.create({ model, max_tokens: 8000, output_config: { effort: 'low' }, messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: image.type, data: image.data } }, { type: 'text', text: ask }] }] }); } catch (e) { throw explain(e); }
-    return { text: r.content.filter(b => b.type === 'text').map(b => b.text).join('').trim(), cut: r.stop_reason === 'max_tokens', cost: ((r.usage?.input_tokens ?? 0) * p[0] + (r.usage?.output_tokens ?? 0) * p[3]) / 1e6 };
+    const ask = 'Write out all the text in this picture exactly as it is, line by line. In a table, write each row on one line with | between the columns. Add nothing else. If there is no text, write: NO TEXT';
+    return this.ask(settings, 'see', async (p, model) => {
+      if (p === 'gemini') return this.gemini(model, { parts: [{ inlineData: { mimeType: image.type, data: image.data } }, { text: ask }], max: 4000, effort: 'low' });
+      if (p === 'groq') {
+        if (image.data.length > 5.3e6) throw new AIError('This picture is too big. Use one under 4 MB.');
+        const r = await this.groq({ model, max_completion_tokens: 950, reasoning_effort: 'none', messages: [{ role: 'user', content: [{ type: 'text', text: ask }, { type: 'image_url', image_url: { url: `data:${image.type};base64,${image.data}` } }] }] });
+        return { text: String(r.message?.content ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').trim(), cut: r.finish_reason === 'length', cost: 0 };
+      }
+      const cost = MODELS[model].price; let r;
+      try { r = await this.claude.messages.create({ model, max_tokens: 8000, output_config: { effort: 'low' }, messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: image.type, data: image.data } }, { type: 'text', text: ask }] }] }); } catch (e) { throw explain(e); }
+      return { text: r.content.filter(b => b.type === 'text').map(b => b.text).join('').trim(), cut: r.stop_reason === 'max_tokens', cost: ((r.usage?.input_tokens ?? 0) * cost[0] + (r.usage?.output_tokens ?? 0) * cost[3]) / 1e6 };
+    });
   }
 
   async reply({ settings, knowledge, properties = [], messages, waiting, name, now, passed, handed, patient = f => f() }) {
-    const model = this.model(settings), free = MODELS[model].provider === 'groq', recent = free ? messages.slice(-24) : messages;     // a shorter history keeps within Groq's free limit
+    messages = tidy(messages).slice(-40);
+    const free = this.has('groq'), recent = free ? messages.slice(-24) : messages;     // whoever answers gets the same, and a shorter history keeps within Groq's free limit
     const words = waiting.map(m => m.text ?? '').join(' '), about = facts(knowledge, words, free ? 7000 : 60000), system = systemPrompt({ settings, knowledge: about.pages });
     const build = lookUp => { const found = properties.length ? pick(properties, { messages, waiting, lookUp, settings }) : { text: 'There are no properties on the list yet.', shown: [], all: true }; return { found, user: chatPrompt({ messages: recent, waiting, name, now, properties: found.text + asked(words, found.shown, settings), extra: about.extra, passed, handed, script: settings.language === 'Urdu script' }) }; };
     let cost = 0, at = build('');
-    const once = async (user, form) => { const o = sayUnknown(unpromise(shape(await (free ? this.askGroq : this.askClaude).call(this, model, { system, form, user, max: words.length > 200 || waiting.length > 3 ? 2600 : 1700 }))), { system, user, shown: at.found.shown, all: properties, settings }); cost += o.cost; return o; };
-    const plain = schema(settings.collect, false), wide = at.found.all || (at.found.need && at.found.step !== 'ask') ? plain : schema(settings.collect, true);     // a second search only when the first one had nothing to go on
+    const once = async (user, form) => { const o = withPhotos(sayUnknown(unpromise(shape(await this.ask(settings, '', (p, model) => this.one(p, model, { system, form, user, max: words.length > 200 || waiting.length > 3 ? 2600 : 1700 })))), { system, user, shown: at.found.shown, all: properties, settings }), { words, messages, all: properties, settings }); cost += o.cost; return o; };
+    const pics = settings.photos > 0, plain = schema(settings.collect, false, pics), wide = at.found.all || at.found.need ? plain : schema(settings.collect, true, pics);     // a second search only when the first one had nothing to go on
     let first = await once(at.user, wide);
     if (first.lookUp) { const more = build(first.lookUp); if (more.found.shown.some(p => !at.found.shown.includes(p))) { at = more; first = await patient(() => once(at.user, plain)); } }
     const context = { system, user: at.user, shown: at.found.shown, all: properties, settings };
-    const faults = o => [wrongScript(o, waiting, settings.language), wrongFacts(o, context), promised(o), unfinished(o, stuck(messages, o))].filter(Boolean).join(' '), wrong = faults(first);
+    const faults = o => [wrongScript(o, waiting, settings.language), at.found.cityFirst && early(o, properties.map(p => p.area).filter(Boolean)), wrongFacts(o, context), promised(o), unfinished(o, stuck(messages, o))].filter(Boolean).join(' '), wrong = faults(first);
     let out = first; this.trace?.({ wrong, first });
     if (wrong) {
-      try { out = await patient(() => once(`${at.user}\n\nYour draft was: ${JSON.stringify({ questions: first.questions, request: first.request, details: first.details, missing: first.missing, action: first.action, topic: first.topic, reply: first.silent ? '' : first.reply })}\n${wrong} Write the final version.`, plain)); }
+      try { out = await patient(() => once(`${at.user}\n\nYour draft was: ${JSON.stringify({ questions: first.questions, request: first.request, details: first.details, missing: first.missing, action: first.action, topic: first.topic, photos: first.photos, reply: first.silent ? '' : first.reply })}\n${wrong} Write the final version.`, plain)); }
       catch { /* the first version is used, unless its figures were wrong */ }                 // a request without every detail is still better than silence
-      if (wrongFacts(out, context)) out = { ...out, action: 'handover', topic: 'unknown', reply: HOLDING[out.language] ?? HOLDING.English, refs: [], reason: 'The figures in the reply could not be checked against your list' };
+      if (wrongFacts(out, context)) out = { ...out, action: 'handover', topic: 'unknown', reply: HOLDING[out.language] ?? HOLDING.English, refs: [], photos: [], reason: 'The figures in the reply could not be checked against your list' };
     }
-    return { ...out, cost };
+    return { ...out, cost, near: at.found.near && offered(out.reply, at.found.names) ? at.found.near : '' };
   }
 }
 
@@ -309,7 +410,7 @@ const HOLDING = {
 };
 
 function shape({ text, refused, cost }) {
-  if (refused) return { action: 'handover', topic: 'unknown', reply: '', refs: [], questions: [], skipped: [], summary: '', reason: 'The AI declined to answer this one', request: '', details: '', missing: [], cost };
+  if (refused) return { action: 'handover', topic: 'unknown', reply: '', refs: [], photos: [], questions: [], skipped: [], summary: '', reason: 'The AI declined to answer this one', request: '', details: '', missing: [], cost };
   let o;
   try { o = JSON.parse(text); } catch { throw new AIError('The AI’s answer was cut off.', true); }
   let reply = String(o.reply ?? '').replace(/\*\*(.+?)\*\*/g, '*$1*').replace(/(\d+(?:\.\d+)?) (kanal|کنال)[,\s(]+(?:the same as )?(\d+) (?:marla|مرلہ)\)?/gi, (all, k, w, m) => Number(m) === k * 20 ? `${k} ${w}` : all).replace(/(?<=\p{L})( ji)? (sahab|sahib|saab|sahiba)(?!\p{L})/giu, ' ji').replace(/(?<=\p{L})( جی)? (صاحب|صاحبہ)(?!\p{L})/gu, ' جی').replace(/^([A-Z]{1,6}-\d{1,6})\s*\|\s*/gm, '$1: ').replace(/[ \t]*\|[ \t]*/g, ', ').replace(/(?<=[.:;]) +(?=[A-Z]{1,6}-\d{1,6} ?[:–-] )/g, '\n').trim().slice(0, 4000);
@@ -319,7 +420,7 @@ function shape({ text, refused, cost }) {
   const request = o.request && o.request !== 'none' ? o.request : '', silent = action === 'handover' && !reply;
   if (silent) reply = HOLDING[o.language] ?? HOLDING.English;      // the customer always hears that it was passed on
   const some = v => Array.isArray(v) ? v.map(x => String(x).trim()).filter(Boolean) : [];
-  return { action, topic: action === 'handover' ? (TOPICS.includes(o.topic) && o.topic !== 'none' ? o.topic : request ? 'request' : 'unknown') : 'none', reply, silent, language: o.language, questions: some(o.questions), skipped: some(o.skipped), team: action === 'answer' ? String(o.for_team ?? '').trim() : '', refs: some(o.refs).slice(0, 8), lookUp: String(o.look_up ?? '').trim(), summary: o.summary ?? '', reason: o.reason ?? '', request, details: request ? String(o.details ?? '').trim() : '', missing: request && Array.isArray(o.missing) ? o.missing.filter(Boolean) : [], conflict: request ? String(o.conflict ?? '').trim() : '', cost };
+  return { action, topic: action === 'handover' ? (TOPICS.includes(o.topic) && o.topic !== 'none' ? o.topic : request ? 'request' : 'unknown') : 'none', reply, silent, language: o.language, questions: some(o.questions), skipped: some(o.skipped), team: action === 'answer' ? String(o.for_team ?? '').trim() : '', refs: some(o.refs).slice(0, 8), photos: action === 'personal' || action === 'none' ? [] : [...new Set(some(o.photos).map(r => r.toUpperCase()))].slice(0, 3), lookUp: String(o.look_up ?? '').trim(), summary: o.summary ?? '', reason: o.reason ?? '', request, details: request ? String(o.details ?? '').trim() : '', missing: request && Array.isArray(o.missing) ? o.missing.filter(Boolean) : [], conflict: request ? String(o.conflict ?? '').trim() : '', cost };
 }
 
 // A second look when the decision doesn't fit the details: passed on too early, or complete but never passed on.
@@ -332,8 +433,13 @@ function wrongScript(o, waiting, fixed = 'same') {
   if (urdu(theirs) + latin(theirs) < 3) return '';
   if (urdu(theirs) > latin(theirs) && urdu(o.reply) < latin(o.reply)) return 'They wrote in Urdu script (اردو), so write the reply in Urdu script.';
   if (!urdu(theirs) && urdu(o.reply) > latin(o.reply)) return 'They wrote in English letters, so write the reply in English letters: English or Roman Urdu, whichever they used.';
+  if (urdu(theirs) || urdu(o.reply) || o.reply.length < 40) return '';
+  const t = theirs.toLowerCase().match(/[a-z']+/g) ?? [], mine = o.reply.toLowerCase().match(/[a-z']+/g) ?? [], n = (list, re) => list.filter(w => re.test(w)).length, roman = n(t, ROMAN), english = n(t, ENGLISH);
+  if (roman > 1 && roman > english && !n(mine, ROMAN)) return 'They wrote in Roman Urdu, so write the reply in Roman Urdu (Urdu in English letters).';
+  if (!roman && english > 1 && n(mine, ROMAN) > 3) return 'They wrote in English, so write the reply in English.';
   return '';
 }
+const ROMAN = /^(hai|hain|hoon|hun|ho|mein|mai|ka|ki|ke|ko|kya|kia|se|nahi|nahin|chahiye|chahye|chaiye|aap|ap|hum|hamare|hamari|paas|mujhe|aur|bhi|wala|wale|wali|dikha\w*|bata\w*|bhej\w*|dein|den|kitn[aei]|kahan|kab|theek|thek|acha|achha|yeh|woh|raha|rahi|rahe|gha?r|karna|lena|dekhn[aei]|koi|kuch|abhi|haan|ji)$/, ENGLISH = /^(the|is|are|do|does|you|your|have|show|want|i|any|for|please|what|which|how|can|some|with|there|me|a|an|in|of|to|and|see|need|looking|yes|it|its|this|that|my|more|give|tell)$/;
 
 // A park, a school or gas is only mentioned when it is written for that property, or in the business pages. Not written is not a "no" either.
 // The sentence that says more than is known is put right here, so the customer does not wait for a second answer.
@@ -371,6 +477,32 @@ export function sayUnknown(o, { system, user, shown, all, settings }) {
   });
   const reply = parts.join('').replace(/[ \t]{2,}/g, ' ').trim(); if (reply === o.reply) return o;
   return { ...o, reply, team: found.length && o.action === 'answer' ? [o.team, ...found.filter(k => !o.team.toLowerCase().includes(k)).map(k => THINGS[k][1])].filter(Boolean).join(', ') : o.team };
+}
+
+// Photos go out when they ask for them, or for details of one property. Only photos that exist, and the reply never speaks of others.
+const PHOTO = /\b(photo\w*|pics?|pictures?|images?|tasve+r\w*|taswe+r\w*)\b|تصویر|تصاویر|فوٹو/i, DETAIL = /\b(details?|more info\w*|more about|tell me (more|about)|tafs[ie]+l\w*|maz[ie]+d)\b|تفصیل|مزید/i;
+const NONE = { English: 'We have no photos of this one here yet', 'Roman Urdu': 'Is ki photos abhi hamare paas yahan nahi hain', 'Urdu script': 'اس کی تصاویر ابھی ہمارے پاس یہاں نہیں ہیں' }, LATE = { English: 'The photos could not be sent just now', 'Roman Urdu': 'Photos abhi nahi bheji ja sakin', 'Urdu script': 'تصاویر ابھی نہیں بھیجی جا سکیں' }, THEY = { English: ', our team will send them to you.', 'Roman Urdu': ', hamari team aap ko bhej degi.', 'Urdu script': '، ہماری ٹیم آپ کو بھیج دے گی۔' };
+// Takes "here are the photos" out of a reply and says instead that the team sends them.
+export function noPhotos(o, late = false, team = true) {
+  const k = /[\u0600-\u06FF]/.test(o.reply) ? 'Urdu script' : o.language === 'Roman Urdu' ? 'Roman Urdu' : 'English', say = (late ? LATE : NONE)[k] + (team ? THEY[k] : k === 'Urdu script' ? '۔' : '.');
+  const rest = o.reply.split(/((?<=[.!?۔؟:])\s+|\n+)/).filter((x, i, all) => i % 2 ? !PHOTO.test(all[i - 1]) : !PHOTO.test(x)).join('').trim();
+  return { reply: rest ? `${say}\n${rest}` : say, photos: [] };
+}
+export function withPhotos(o, { words, messages, all, settings }) {
+  if (!(settings.photos > 0) || !o.reply || o.silent) return { ...o, photos: [] };
+  const by = r => all.find(p => p.ref.toUpperCase() === r.toUpperCase()), have = {}; for (const m of messages) if (m.photos) have[m.ref] = (have[m.ref] ?? 0) + m.photos;
+  const asks = PHOTO.test(words), about = [...new Set(o.refs.map(r => r.toUpperCase()))].map(by).filter(Boolean), one = about.length === 1 ? about[0] : null;
+  let photos = o.photos.map(by).filter(p => p?.photos?.length); const wanted = o.photos.length > 0 || asks;
+  if (!photos.length && one?.photos?.length && !o.request && o.action === 'answer' && (asks || DETAIL.test(words) && !have[one.ref])) photos = [one];
+  if (!asks && DETAIL.test(words)) photos = photos.filter(p => !have[p.ref]);                       // "more details" a second time does not bring the same photos again
+  const next = { ...o, photos: photos.map(p => p.ref) };
+  if (photos.length) return o.action === 'handover' && o.topic === 'media' && !/video|map|location|document|naqsh|papers|ویڈیو|نقشہ/i.test(words) ? { ...next, action: 'answer', topic: 'none' } : next;
+  // It says that photos are here or on their way, but there are none to send.
+  const claim = o.reply.split(/(?<=[.!?۔؟])\s+|\n+/).some(x => PHOTO.test(x) && !/[?؟]\s*$/.test(x) && !TEAM.test(x) && !NO.test(x));
+  const alone = settings.handle.media === 'self', tell = !alone && o.action === 'answer' && !o.request && { action: 'handover', topic: 'media', reason: 'Wants photos' + (about.length ? ' of ' + about.map(p => p.ref).join(', ') : '') };
+  const theirs = about.filter(p => p.photos?.length).slice(0, 3); if (claim && wanted && theirs.length) return { ...next, photos: theirs.map(p => p.ref) };        // it speaks of them but did not add them
+  if (claim && wanted) return { ...next, ...noPhotos(o, false, !alone), ...tell };
+  return asks && one && !one.photos?.length ? { ...next, ...tell } : next;                         // she said there are none: you may have some on your phone
 }
 
 // Every price and reference in a reply has to exist in what the AI was given. Anything else was made up.

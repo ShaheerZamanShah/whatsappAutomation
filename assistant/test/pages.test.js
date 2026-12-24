@@ -29,7 +29,7 @@ test('search: when nothing fits, the nearest ones say what is different', () => 
 });
 
 test('what the AI is given: the matching properties, never your private notes, never hidden ones', () => {
-  const all = list.map(p => p.ref === 'NQ-117' ? { ...p, private: 'Owner Asif 0300 9998887, lowest 3.40' } : p.ref === 'NQ-121' ? { ...p, status: 'hidden' } : p), out = pick(all, { messages: [said('10 marla ghar bahria town mein, budget 4 crore')], settings: DEFAULTS });
+  const all = list.map(p => p.ref === 'NQ-117' ? { ...p, private: 'Owner Asif 0300 9998887, lowest 3.40' } : p.ref === 'NQ-121' ? { ...p, status: 'hidden' } : p), out = pick(all, { messages: [said('10 marla ghar bahria town lahore mein, budget 4 crore')], settings: DEFAULTS });
   assert.match(out.text, /NQ-117 \| available \| House for sale \| Bahria Town/i); assert.doesNotMatch(out.text, /Asif|9998887|3\.40|NQ-121/);
   const quiet = line(all[0], { ...DEFAULTS, sharePrice: false, shareBlock: false }); assert.match(quiet, /only the team tells it/); assert.doesNotMatch(quiet, /crore|Block C/); assert.doesNotMatch(line({ ...all[0], notes: 'Demand Rs 8.75 crore, lift' }, { ...DEFAULTS, sharePrice: false }), /8\.75|crore/);
 });
@@ -41,7 +41,7 @@ test('what the AI is given: earlier wishes stay, newer ones win, and a property 
 
 test('the reply uses your property list, and shows which ones it was about', async t => {
   const x = await setup(t, { homes: true, answer: () => ({ reply: 'NQ-117 is Rs 3.65 crore.', refs: ['NQ-117', 'NQ-999'], questions: ['price', 'place'] }) });
-  x.kapso.customer(A, '10 marla house in Bahria Town?'); await until(() => x.store.history(A).at(-1)?.who === 'assistant');
+  x.kapso.customer(A, '10 marla house in Bahria Town Lahore?'); await until(() => x.store.history(A).at(-1)?.who === 'assistant');
   assert.match(x.prompt(), /NQ-117[^\n]*Bahria Town[^\n]*3\.65 crore/); assert.deepEqual(JSON.parse(x.store.history(A).at(-1).meta).refs, ['NQ-117']);
 });
 test('a wrong price is never sent: it looks again, and if it is still wrong the customer gets a holding reply and you are told', async t => {

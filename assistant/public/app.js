@@ -47,7 +47,7 @@ function frame(force) {
 
 let flagged = null;
 async function tick() {
-  const S = st.S = await api('state'), linked = !!S.settings.phoneNumberId, lines = [...S.problems.map(p => [p.where === 'alert' ? '' : '.need', p.text]), ...(!S.aiOK ? [['.bot', 'Connect the AI to begin. It takes about two minutes.', 'zara/connect']] : !linked && st.page !== 'zara' ? [['.bot', 'Your WhatsApp number is not connected yet.', 'zara/connect']] : [])], k = JSON.stringify([lines, st.page]);
+  const S = st.S = await api('state'), linked = !!S.settings.phoneNumberId, lines = [...S.problems.map(p => [p.where === 'alert' ? '' : '.need', p.text]), ...S.ais.filter(a => a.state === 'bad' && !S.problems.some(p => p.text.includes(a.text))).map(a => ['.need', a.text, 'zara/connect']), ...(!S.aiOK ? [['.bot', 'Connect the AI to begin. It takes about two minutes.', 'zara/connect']] : !linked && st.page !== 'zara' ? [['.bot', 'Your WhatsApp number is not connected yet.', 'zara/connect']] : [])], k = JSON.stringify([lines, st.page]);
   if (alerts.dataset.k !== k) { alerts.dataset.k = k; alerts.replaceChildren(...lines.map(([c, t, to]) => h('div.banner' + c, {}, h('p', {}, t), to && h('button.btn.s', { type: 'button', onclick: () => go(to) }, 'Open Connections')))); }
   const need = new Map(S.chats.filter(c => c.needs).map(c => [c.id, c]));
   if (flagged && 'Notification' in window && Notification.permission === 'granted') for (const [id, c] of need) if (flagged.get(id)?.needs !== c.needs) new Notification(who(c) + ' needs you', { body: c.needs, tag: id });
@@ -76,5 +76,5 @@ async function loop(start) {
 }
 loop(true);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && next && st.S) { clearTimeout(next); loop(); } });
-addEventListener('hashchange', () => { const p = location.hash.slice(1); if (p !== st.page) go(p); });
+addEventListener('hashchange', () => { const p = location.hash.slice(1); if (st.S && p !== st.page) go(p); });
 addEventListener('beforeunload', e => { if (document.querySelector('dialog.drawer.wide[open]')) e.preventDefault(); });

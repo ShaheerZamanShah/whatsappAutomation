@@ -8,6 +8,7 @@ THE THREE PAGES
 
 Properties   Everything you have to sell or rent. Add one by hand, or upload a list (Excel, Word, PDF, photo, or pasted text)
              and check what was read before it is saved. Zara answers customers from this page.
+             Add photos under Edit. The first one is what a customer sees first.
 Chats        Every conversation. "Needs you" at the top is what is waiting for you. You can write from here or from your phone.
 Zara         How she talks, what she may share, when she passes a chat to you, her working hours, and the connections.
              Try any change in the test chat beside it.
@@ -16,6 +17,9 @@ Zara         How she talks, what she may share, when she passes a chat to you, h
 HOW IT BEHAVES
 
 - Zara answers only from your Properties page and your business pages. If something isn't there, she says the team will check, and tells you what to check.
+- Before she shows properties she finds out which city they are looking in and what kind of property they want. She asks once, and not when it is already clear (Johar Town is in Lahore).
+- Nothing in the area they name? She says so, names the areas close by where you do have something, and asks if they want to see those. Close by means within about 8 km. For an area she doesn't know, she never says that something is close.
+- She offers photos or a visit when she shows properties, and sends the photos when someone asks for them or for details of one property. If a property has no photos, she says the team will send them, and tells you.
 - When you reply to someone yourself, she goes quiet in that chat for 2 hours. Other chats carry on.
 - "Let Zara answer" gives a chat back to her. If the customer's last message has no answer yet, she answers it straight away.
 - When your 2 hours are over and the customer is still waiting, she answers.
@@ -30,11 +34,14 @@ KEEP IN MIND
 
 - The computer must stay on, awake and online.
 - WhatsApp allows replies for 24 hours after a customer's last message. After that, only you can write, from your phone.
-- Groq's free plan allows about 1 or 2 replies a minute and 40 to 50 a day; after that a simpler backup AI answers until it opens again. When several messages come at once, some wait up to a minute.
+- Every photo counts as one WhatsApp message. How many go out at a time is on the Zara page, under "What Zara does".
+- Three AIs can answer: Gemini first, then Groq, then Claude. When one has used up its limit or doesn't work, the next one takes over by itself, and she goes back to the first one when it opens again. Add the keys under Zara, Connections. One is enough to start.
+- Gemini and Groq are free up to a limit. Gemini's opens again at midnight in California, which is 1 pm in Pakistan in winter and 12 noon in summer. Groq's opens again bit by bit. Claude is paid per reply.
+- Gemini stays free as long as billing is off for the Google project the key belongs to.
 - Open the WhatsApp Business app on your phone at least once every 13 days, or WhatsApp disconnects the number.
 - Reply from your phone or from the Chats page, not from WhatsApp for Windows. Messages sent there may not reach the assistant.
 - Group chats are never answered.
-- Customer messages pass through Kapso (the WhatsApp connection) and the AI you chose (Groq or Claude).
+- Customer messages pass through Kapso (the WhatsApp connection) and the AI that answers (Gemini, Groq or Claude). On Gemini's free plan, Google may use them to improve its products.
 
 
 PUT IT ONLINE (so it works with this computer off)
@@ -49,13 +56,13 @@ It needs a host that keeps one program running and keeps its files. Railway does
     Without the volume, everything is lost at the next update.
  7. Press Deploy and wait until it is running. Then Settings, Networking, Generate Domain. That address is your control page.
  8. On this computer: Zara, Connections, "Save a copy". Then switch Zara to Off and close the black window.
- 9. On the new address: sign in, Zara, Connections, "Load a copy". Then paste your Groq key and your Kapso key there.
+ 9. On the new address: sign in, Zara, Connections, "Load a copy". Then paste your AI keys and your Kapso key there.
 10. Try the test chat, then switch her on.
 
 - Run only one copy at a time. Two copies would both answer the same customer. The page warns you if that happens.
 - Chats from before stay on this computer. Kapso's recent messages load again by themselves.
 - To change the password, change PAGE_PASSWORD. Everyone is signed out.
-- Save a copy now and then. It does not include keys or chats.
+- Save a copy now and then. It includes your photos, but not keys or chats.
 
 
 WHERE THINGS ARE
@@ -63,6 +70,7 @@ WHERE THINGS ARE
 - data        your keys, settings, properties and chats. Never share this folder or put it on GitHub.
 - knowledge   your business pages, as plain text files
 - test        automatic checks. Run them with: npm test
+- public/areas.js   the areas she knows and where they are. Positions: (c) OpenStreetMap contributors, openstreetmap.org/copyright
 
 
 TO DISCONNECT YOUR NUMBER

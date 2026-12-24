@@ -1,6 +1,7 @@
 // Understands a search the way people type it, in English, Roman Urdu or Urdu, and decides which properties fit.
 // The Properties page and the assistant both use this file, so they always agree.
 import { TYPES, FEATURES, group, sqft, money, size as sizeText, place as placeText, UNITS } from './property.js';
+import { WHERE, SAME } from './areas.js';
 
 const L = '(?<![\\p{L}\\p{N}_])', R = '(?![\\p{L}\\p{N}_])';
 const rx = s => new RegExp(L + '(?:' + s + ')' + R, 'gu');
@@ -36,13 +37,13 @@ export function canon(s) {
   let t = ' ' + norm(s) + ' ';
   t = t.replace(/(\d)(?=(?!st|nd|rd|th|x\d)\p{L}{2,})/gu, '$1 ').replace(/(\d)k(?![\p{L}\p{N}])/gu, '$1 k').replace(/(\d)-(?=(marla|kanal|bed|bath|crore|lakh)s?\b)/g, '$1 ');
   for (const [a, b] of CANON) t = t.replace(a, b);
-  t = t.replace(/\b(phase|فیز|ph)[ .:#-]*(\d{1,2}|x?(?:i{1,3}|iv|vi{0,3}|ix)|x)(?![\p{L}\p{N}])/gu, (_, a, n) => 'phase_' + (ROMAN[n] ?? n)).replace(/فیز[ -]*(\d{1,2})(?!\d)/g, 'phase_$1');
+  t = t.replace(/\b(phase|فیز|ph|phas|phse|pahse|phaze|fase)[ .:#-]*(\d{1,2}|x?(?:i{1,3}|iv|vi{0,3}|ix)|x)(?![\p{L}\p{N}])/gu, (_, a, n) => 'phase_' + (ROMAN[n] ?? n)).replace(/فیز[ -]*(\d{1,2})(?!\d)/g, 'phase_$1');
   t = t.replace(new RegExp(`${L}dha[ -]*(\\d{1,2})${free}`, 'gu'), 'dha phase_$1');
   t = t.replace(new RegExp(`(phase_\\d{1,2}) ?(?:or|ya|and|aur|,|/|&) ?(?:phase_)?(\\d{1,2})${free}`, 'gu'), '$1 or phase_$2').replace(new RegExp(`(phase_\\d{1,2}) ?(?:or|ya|and|aur|,|/|&) ?(\\d{1,2})${free}`, 'gu'), '$1 or phase_$2');
   t = t.replace(/(phase_\d{1,2}) ?(?:or|ya|and|aur|,|\/|&) ?([3-9]|1[0-3]) (?=kanal)/g, '$1 or phase_$2 ');   // "phase 5 or 6 kanal house": nobody means 6 kanal here
   t = t.replace(/(?<![\p{L}\p{N}_])(?:block|blk|بلاک)[ .:#-]*([a-z]{1,2}-?\d{0,2}|\d{1,2}[a-z]?)(?![\p{L}\p{N}])/gu, (m, b) => NOT_BLOCK.has(b) ? m : 'block_' + b.replace('-', ''));
   t = t.replace(/(?<![\p{L}\p{N}_])([a-z]{1,2}-?\d{0,2}) (?:block|blk)(?![\p{L}\p{N}_])/gu, (m, b) => NOT_BLOCK.has(b) ? m : 'block_' + b.replace('-', ''));
-  t = t.replace(/(?<![\p{L}\p{N}_])(?:sector|سیکٹر)[ .:#-]*([a-z]{1,2}-?\d{1,2}|[a-z]|\d{1,2})(?![\p{L}\p{N}])/gu, (_, b) => 'sector_' + b.replace('-', ''));
+  t = t.replace(/(?<![\p{L}\p{N}_])(?:sector|سیکٹر)[ .:#-]*([a-z]{1,2}-?\d{1,2}|[a-z]|\d{1,2})(?![\p{L}\p{N}])/gu, (_, b) => (/^[b-i]-?\d/.test(b) ? '' : 'sector_') + b.replace('-', ''));
   t = t.replace(/(?<![\p{L}\p{N}_])(precinct|street|scheme) ?(?:no\.? ?)?#?(\d{1,3})(?![\p{L}\p{N}])/gu, '$1_$2');
   t = t.replace(/(?<![\p{L}\p{N}_])park ?view (?=city|society|housing|villas?)/gu, 'parkview ');   // a society, not a view of a park
   t = t.replace(/(?<![\p{L}\p{N}_])gulberg[ -]*(i{1,3}|iv|v)(?![\p{L}\p{N}])/gu, (_, r) => 'gulberg ' + ROMAN[r]);
@@ -117,6 +118,29 @@ const CITIES = 'lahore|karachi|islamabad|rawalpindi|faisalabad|multan|gujranwala
 const UNIT = /^(?:phase|block|sector|precinct|street|scheme|gulberg|askari|johar|model)_|^[b-i]\d{1,2}$/;
 const words = s => canon(s).match(/[\p{L}\p{N}_']+/gu) ?? [];
 
+/* ---------- which city, and what is close to what ---------- */
+const MAP = Object.fromEntries(Object.entries(WHERE).map(([city, rows]) => [city, new Map(rows.trim().split(/\s*\n\s*/).map(r => { const [name, at] = r.replace('?', '').split(': '); return [words(name).join(' '), { quiet: r[0] === '?', at: at ? at.split(' / ').map(x => x.split(',').map(Number)) : [] }]; }))]));
+const TWIN = { islamabad: 'rawalpindi', rawalpindi: 'islamabad' };
+export const around = cities => [...new Set(cities.flatMap(c => [c, TWIN[c]]).filter(Boolean))];
+// What the map has for a place, such as ["dha", "phase_6"]. A place that is not on it itself, such as "dha", has all its parts.
+function onMap(tokens, city) {
+  const w = tokens.filter((x, i) => !/^(block|street|precinct)_/.test(x) && !(i && /^(sector_|[b-i]\d)/.test(x))), m = MAP[city]; let key = w.join(' '); key = SAME[key] ?? key; if (!m || !key) return [];
+  for (let whole = true; ; whole = false) {
+    const unit = UNIT.test(key.split(' ').at(-1)), out = m.has(key) ? [m.get(key)] : [...m].filter(([k]) => k.startsWith(key + ' ') && (unit || whole && UNIT.test(k.slice(key.length + 1).split(' ')[0]))).map(x => x[1]);
+    if (out.length || !key.includes(' ') || unit) return out;
+    const cut = key.lastIndexOf(' '), rest = key.slice(0, cut); if (!rest.split(' ').some(x => UNIT.test(x)) && !/^(extension|ext|society|housing|scheme|colony)$/.test(key.slice(cut + 1))) return []; key = rest;      // "DHA Phase 9 Prism" is in "DHA Phase 9", but "Gulberg Greens" is not in "Gulberg"
+  }
+}
+export const spots = (tokens, cities = Object.keys(MAP)) => cities.flatMap(c => onMap(tokens, c).flatMap(x => x.at));
+export const homes = places => Object.keys(MAP).filter(c => places.some(x => onMap(x, c).some(r => !r.quiet)));
+let BASE = null; const km = (a, b) => Math.hypot((a[0] - b[0]) * 111.2, (a[1] - b[1]) * 111.2 * Math.cos(a[0] * Math.PI / 180));
+// How far a property is from a place, in kilometres between the middles of both areas. Null when one of them is not on the map.
+export function distance(p, from) {
+  const b = bag(p), name = p.area && (parse(p.area, BASE ??= lexicon([]), { chat: true }).places?.[0] ?? words(p.area)); b.at ??= name ? spots(name, p.city && MAP[words(p.city)[0]] ? around([words(p.city)[0]]) : p.city ? [] : undefined) : [];
+  return from.length && b.at.length ? Math.min(...from.flatMap(x => b.at.map(y => km(x, y)))) : null;
+}
+export const read = t => words(t);
+
 const memo = new WeakMap();
 function bag(p) {
   let b = memo.get(p);
@@ -127,7 +151,7 @@ const compact = r => String(r ?? '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, ''
 
 // What the search knows about your own list: reference numbers and area names.
 export function lexicon(list) {
-  const refs = new Map(list.filter(p => p.ref).map(p => [compact(p.ref), p.ref])), names = new Set(AREAS.map(a => words(a).join(' ')));
+  const refs = new Map(list.filter(p => p.ref).map(p => [compact(p.ref), p.ref])), names = new Set([...AREAS, ...Object.values(MAP).flatMap(m => [...m.keys()])].map(a => words(a).filter(x => !UNIT.test(x)).join(' ')).filter(Boolean));
   for (const p of list) if (p.area) { const w = words(p.area).filter(x => !UNIT.test(x)); if (w.length) { names.add(w.join(' ')); } }
   const phrases = [...names].map(n => n.split(' ')).sort((a, b) => b.length - a.length);
   return { refs, phrases, vocab: new Set([...phrases.flat(), ...CITIES].filter(w => w.length > 4)), text: new Set(list.flatMap(p => [...bag(p).all])) };
@@ -148,6 +172,7 @@ export function parse(text, lex, { chat = false } = {}) {
   if (!chat) t = t.replace(/^ #?(\d{1,6}) $/, (m, d) => { const all = [...lex.refs].filter(([k]) => k.replace(/^\D+/, '') === d).map(x => x[1]); if (!all.length) return m; refs.push(...all); return ' '; });
   if (refs.length) n.refs = [...new Set(refs)];
 
+  if (chat) hit(new RegExp(`${L}(?:from|living in|live in|lives in|based in|moving from|shifting from) (?:${CITIES.join('|')})${R}|${L}(?:${CITIES.join('|')}) (?:se (?:hoon|hun|hu|hain|shift|aa|move)|mein (?:rehta|rehti|rehte))`, 'gu'));   // where they are now, not where they look
   hit(new RegExp(`${N} ?(?:crore|lakh|thousand) ?(?:per|/|fi) ?(?:marla|kanal|sqft)`, 'gu'));
   let r;
   [t, r] = amounts(t, 'crore|lakh|thousand|million|billion', (v, u) => v * RUPEES[u], { exact: chat ? 0 : 0.15 });
@@ -217,6 +242,8 @@ export const meant = price => { const top = price?.max ?? price?.at ?? price?.mi
 export const hasNeeds = n => ['refs', 'purpose', 'types', 'price', 'size', 'beds', 'places', 'cities', 'features', 'either', 'possession'].some(k => n[k]);
 
 /* ---------- does it fit? ---------- */
+// "Johar Town Phase 2" and a home that only says "Johar Town": it may well be there, so that is said and not "no".
+const PART = /^(phase|gulberg|askari|johar|model)_/, unsure = (x, set) => x.some(w => PART.test(w)) && ![...set].some(w => PART.test(w)) && x.every(w => PART.test(w) || set.has(w));
 const within = (v, r) => (r.min == null || v >= r.min * 0.9999) && (r.max == null || v <= r.max * 1.0001);
 const sees = (set, w) => set.has(w) || [...set].some(x => (w.length > 1 && x.startsWith(w)) || (w.length > 4 && x.length > 4 && oneOff(w, x)));
 const nameOf = tokens => tokens.map(w => w.includes('_') ? w.replace(/^(gulberg|askari|johar|model)_/, '').replace('_', ' ') : w).join(' ').replace(/\b[a-z]/g, c => c.toUpperCase()).replace(/\bParkview\b/, 'Park View').replace(/\bDha\b/, 'DHA').replace(/\bMm\b/, 'MM').replace(/\b(Block|Sector) ([a-z]\w*)/gi, (_, a, b) => a + ' ' + b.toUpperCase());
@@ -227,8 +254,8 @@ export function misses(p, n) {
   if (n.refs?.length && !n.refs.includes(p.ref)) add(9, 'another reference', 'ref');
   if (n.purpose && p.purpose !== n.purpose) add(8, p.purpose === 'rent' ? 'for rent' : 'for sale', 'purpose');
   if (n.types?.length && !n.types.includes(p.type)) add(n.types.some(t => group(t) === group(p.type)) ? 2 : 7, (TYPES[p.type]?.label ?? 'other type').toLowerCase(), 'type');
-  if (n.places?.length && !n.places.some(x => x.every(w => b.place.has(w)))) add(n.places.some(x => b.place.has(x[0])) ? 1.6 : 3.2, 'in ' + (p.area || p.city || 'another area'), 'place');
-  if (n.cities?.length && p.city && !n.cities.some(c => b.city.has(c))) add(6, 'in ' + p.city, 'city');
+  if (n.places?.length && !n.places.some(x => x.every(w => b.place.has(w)))) { const part = n.places.some(x => unsure(x, b.place)); add(part ? 0.5 : n.places.some(x => b.place.has(x[0])) ? 1.6 : 3.2, 'in ' + (p.area || p.city || 'another area') + (part ? ', which phase or part is not given' : ''), part ? 'part' : 'place'); }
+  if (n.cities?.length && p.city && !(n.places ? around(n.cities) : n.cities).some(c => b.city.has(c))) add(6, 'in ' + p.city, 'city');
   if (n.price) {
     if (!p.price) add(1.5, 'no price set', 'price');
     else if (n.price.max != null && p.price > n.price.max * 1.0001) add(1 + (p.price / n.price.max - 1) * 7, `${money(p.price - n.price.max)} over ${n.price.at ? 'that' : 'the budget'}`, 'price');

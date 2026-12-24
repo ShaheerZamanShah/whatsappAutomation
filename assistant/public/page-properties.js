@@ -3,6 +3,7 @@ import { st, h, api, toast, run, icon, ask, drawer, seg, chips, field, pick, man
 import { TYPES, GROUPS, FEATURES, STATUS, POSSESSION, UNITS, group, isHome, isPlot, sqft, money, price, size, place, near, title, forWhat, facts, missing, statusText } from './property.js';
 import { parse, search, lexicon, describe, moneyIn, hasNeeds } from './search.js';
 import { plan } from './plan.js';
+import { src, photoBox, gallery } from './photos.js';
 
 const NONE = { tab: 'all', purpose: '', areas: [], price: null, size: null, beds: [], baths: 0, features: [], possession: '', status: 'open', sort: 'new' };
 let list = [], next = '', stamp = -1, q = '', f = { ...NONE }, picked = null, review = null;       // kept while you visit another page
@@ -15,7 +16,7 @@ export const find = ref => list.find(p => p.ref.toUpperCase() === String(ref).to
 /* ---------- one line in the list ---------- */
 export function line(p, { onclick, extra, miss, before } = {}) {
   const tag = p.status !== 'available' && h('span.tag.' + p.status, {}, statusText(p)), lacks = !miss && missing(p), some = facts(p).slice(0, 5);
-  return h('div.prop' + (p.status === 'done' || p.status === 'hidden' ? '.off' : ''), {}, before, h('button.go', { type: 'button', onclick, 'aria-label': `${title(p)}, ${near(p)}, ${price(p)}` }, plan(p),
+  return h('div.prop' + (p.status === 'done' || p.status === 'hidden' ? '.off' : ''), {}, before, h('button.go', { type: 'button', onclick, 'aria-label': `${title(p)}, ${near(p)}, ${price(p)}` }, p.photos?.length ? h('img.plan.photo', { src: src(p.photos[0], true), alt: '', loading: 'lazy' }) : plan(p),
     h('span.what', {}, h('b', {}, title(p)), h('span', {}, place(p) || 'Location not given'), h('small', {}, some.join('  ·  '), miss?.length ? h('em', {}, (some.length ? '  ·  ' : '') + 'But ' + miss.map(m => m.text).join(', ')) : lacks?.length ? h('em', {}, (some.length ? '  ·  ' : '') + lacks.join(' and ').replace(/^./, c => c.toUpperCase()) + ' not filled in') : null)),
     h('span.cost', {}, h('b', {}, p.price ? money(p.price) : 'No price'), h('span', {}, p.purpose === 'rent' ? 'a month' : 'For sale'), h('small', {}, tag, p.ref))), extra);
 }
@@ -29,9 +30,10 @@ export function openProperty(p, changed = async () => {}) {
   drawer(title(p), close => {
     const status = pick([['available', 'Available'], ['hold', 'Under offer'], ['done', p.purpose === 'rent' ? 'Rented' : 'Sold'], ['hidden', 'Hidden from customers']], p.status, v => run(async () => { p = await api('properties', { id: p.id, p: { ...p, status: v } }); await changed(); toast(v === 'available' ? `${me()} offers it to customers.` : `${me()} no longer offers it.`); })(), { 'aria-label': 'Status' });
     const lacks = missing(p);
-    return [h('div.hero', {}, plan(p, true), h('button.round', { type: 'button', onclick: close, 'aria-label': 'Close' }, icon('x'))), h('div.pad', {},
+    return [h('div.hero', {}, p.photos.length ? gallery(p.photos, title(p)) : plan(p, true), h('button.round', { type: 'button', onclick: close, 'aria-label': 'Close' }, icon('x'))), h('div.pad', {},
       h('p.ref', {}, `${p.ref} · ${forWhat(p)}`), h('h2', {}, title(p)), h('p.at', {}, place(p)), h('p.big', {}, price(p)),
-      h('div.row', {}, h('div.grow', {}, status), h('button.btn', { type: 'button', onclick: run(async () => { await navigator.clipboard.writeText(words(p)); toast('Copied. Paste it into any chat.'); }) }, icon('copy'), 'Copy details'), h('button.btn.pri', { type: 'button', onclick: () => { close(true); editProperty(p, changed); } }, 'Edit')),
+      h('div.row.todo', {}, h('div.grow', {}, status), h('button.btn', { type: 'button', onclick: run(async () => { await navigator.clipboard.writeText(words(p)); toast('Copied. Paste it into any chat.'); }) }, icon('copy'), 'Copy details'), h('button.btn.pri', { type: 'button', onclick: () => { close(true); editProperty(p, changed); } }, 'Edit')),
+      !p.photos.length && h('button.btn', { type: 'button', onclick: () => { close(true); editProperty(p, changed, { photos: true }); } }, icon('plus'), 'Add photos'),
       lacks.length > 0 && h('p.note', {}, `Customers usually ask about the ${lacks.join(' and the ')}. Add it so ${me()} can answer.`),
       h('dl.facts', {}, cell('Size', u), cell('Bedrooms', p.beds), cell('Bathrooms', p.baths), cell('Floors', p.floors), cell('On floor', p.floor === 'G' ? 'Ground' : p.floor), cell('Parking', p.parking && many(p.parking, 'car')), cell('Road', p.road && p.road + ' ft wide'), cell('Possession', POSSESSION[p.possession]), cell('Built', p.year)),
       Object.entries(by).map(([k, v]) => h('div.part', {}, h('h3', {}, k), h('p', {}, v.join(', ')))), p.landmarks && h('div.part', {}, h('h3', {}, 'Nearby'), h('p', {}, p.landmarks)), p.notes && h('div.part', {}, h('h3', {}, 'Details'), h('p.pre', {}, p.notes)),
@@ -42,8 +44,8 @@ export function openProperty(p, changed = async () => {}) {
 
 /* ---------- adding and editing ---------- */
 const MAIN = { houses: 'house', apartments: 'flat', plots: 'plot', commercial: 'shop' }, SAY = { houses: 'House', apartments: 'Apartment', plots: 'Plot', commercial: 'Commercial' };
-export function editProperty(p = {}, done = async () => {}, { draft } = {}) {
-  const v = { type: 'house', purpose: 'sale', status: 'available', unit: 'marla', features: [], city: list.find(x => x.city)?.city ?? 'Lahore', ...p }; let was = '';
+export function editProperty(p = {}, done = async () => {}, { draft, photos } = {}) {
+  const v = { type: 'house', purpose: 'sale', status: 'available', unit: 'marla', features: [], city: list.find(x => x.city)?.city ?? 'Lahore', ...p }, shots = photoBox(p.photos); let was = '', made = null;
   const inp = (k, o = {}) => h('input.inp', { value: v[k] ?? '', oninput: e => v[k] = e.target.value, autocomplete: 'off', ...o }), num = (k, o) => inp(k, { inputmode: 'numeric', ...o }), names = k => [...new Set(list.map(x => x[k]).filter(Boolean))].sort();
   const many1 = v.price >= 1e7 ? 1e7 : v.price >= 1e5 ? 1e5 : v.price ? (v.price >= 1e3 && v.price % 1e3 === 0 ? 1e3 : 1) : v.purpose === 'rent' ? 1e3 : 1e7;
   const amount = h('input.inp', { inputmode: 'decimal', value: v.price ? Number((v.price / many1).toFixed(5)) : '', placeholder: '2.35', autocomplete: 'off' }), per = pick([[1e7, 'crore'], [1e5, 'lakh'], [1e3, 'thousand'], [1, 'rupees']], many1, null, { 'aria-label': 'Crore or lakh' }), heard = h('small.heard', { role: 'status' });
@@ -57,7 +59,7 @@ export function editProperty(p = {}, done = async () => {}, { draft } = {}) {
     const sets = {}; for (const [k, x] of Object.entries(FEATURES)) if (x.for.includes(g)) (sets[x.set] ??= []).push([k, x.label]);
     feats.replaceChildren(...Object.entries(sets).map(([name, o]) => h('div.fset', {}, h('span', {}, name), chips(o, v.features, on => { const mine = new Set(o.map(a => a[0])); v.features = [...v.features.filter(k => !mine.has(k)), ...on]; }))));
   };
-  const err = h('p.err', { role: 'alert' }), look = () => JSON.stringify(v), area = (k, rows, o) => h('textarea.inp.ta', { rows, value: v[k] ?? '', oninput: e => v[k] = e.target.value, ...o });
+  const err = h('p.err', { role: 'alert' }), look = () => JSON.stringify(v) + shots.key(), area = (k, rows, o) => h('textarea.inp.ta', { rows, value: v[k] ?? '', oninput: e => v[k] = e.target.value, ...o });
   const lists = ['area', 'block', 'city'].map(k => h('datalist', { id: 'dl-' + k }, names(k).map(x => h('option', { value: x }))));
   drawer(p.id ? 'Edit property' : 'Add a property', close => {
     const save = h('button.btn.pri', {}, draft ? 'Use these details' : p.id ? 'Save changes' : 'Add property');
@@ -65,9 +67,10 @@ export function editProperty(p = {}, done = async () => {}, { draft } = {}) {
     return [h('header.dh', {}, h('h2', {}, p.id ? `Edit ${p.ref}` : draft ? 'Check this property' : 'Add a property'), h('button.round', { type: 'button', onclick: close, 'aria-label': 'Close' }, icon('x'))),
       h('form.pad.form', { onsubmit: async e => {
         e.preventDefault(); err.textContent = ''; save.disabled = true;
-        try { if (draft) { await done({ ...v, size: Number(String(v.size ?? '').replace(/,/g, '')) || null }); close(true); } else { const r = await api('properties', { id: p.id, p: { ...v, sample: undefined } }); close(true); await done(r); toast(p.id ? 'Saved.' : `${r.ref} is on your list. ${me()} can offer it now.`); } } catch (x) { err.textContent = x.message; err.scrollIntoView({ block: 'nearest' }); }
+        try { if (draft) { await done({ ...v, size: Number(String(v.size ?? '').replace(/,/g, '')) || null }); close(true); } else { if (shots.busy()) throw new Error('One moment, the photos are still being read.'); const r = made = await api('properties', { id: p.id ?? made?.id, p: { ...v, sample: undefined } }); await shots.save(r.id); close(true); await done(r); toast(p.id ? 'Saved.' : `${r.ref} is on your list. ${me()} can offer it now.`); } } catch (x) { err.textContent = x.message; err.scrollIntoView({ block: 'nearest' }); }
         save.disabled = false;
       } }, lists,
+        !draft && shots.node,
         h('section', {}, kinds, sub, seg('Sale or rent', [['sale', 'For sale'], ['rent', 'For rent']], v.purpose, x => { v.purpose = x; if (!amount.value) per.value = x === 'rent' ? 1e3 : 1e7; cost(); })),
         h('section', {}, h('h3', {}, 'Where is it?'), h('div.grid2', {}, field('Society or area', inp('area', { list: 'dl-area', placeholder: 'DHA Phase 6' })), field('Block, sector or street', inp('block', { list: 'dl-block', placeholder: 'Block C' })), field('City', inp('city', { list: 'dl-city' })), field('Landmarks nearby', inp('landmarks', { placeholder: 'Park, school, mosque, main road' })))),
         h('section', {}, h('h3', {}, 'Price and size'), h('div.grid2', {}, h('div.fld', {}, h('label', { for: (amount.id = 'amt') }, 'Price'), h('div.join', {}, amount, per), heard), h('div.fld', {}, h('label', { for: 'sz' }, 'Size'), h('div.join', {}, inp('size', { id: 'sz', inputmode: 'decimal', placeholder: '10' }), pick(Object.entries(UNITS), v.unit, x => v.unit = x, { 'aria-label': 'Unit' })))), rooms),
@@ -76,6 +79,7 @@ export function editProperty(p = {}, done = async () => {}, { draft } = {}) {
           h('div.grid2', {}, field('Reference', inp('ref', { placeholder: draft ? 'Given when you save' : next })), field('Status', pick(Object.entries(STATUS), v.status, x => v.status = x)))),
         err, h('div.stick', {}, save, h('button.btn', { type: 'button', onclick: close }, 'Cancel')))];
   }, { wide: true, guard: async () => look() === was || ask('Close without saving?', ['Your changes to this property will be lost.'], 'Close without saving', true) });
+  if (photos) shots.open();
 }
 
 /* ---------- from a file ---------- */

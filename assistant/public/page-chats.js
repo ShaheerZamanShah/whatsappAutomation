@@ -1,5 +1,6 @@
 // Page 2: every chat, who is answering it, and a place to write yourself.
 import { st, h, api, toast, run, icon, ask, seg, clock, day, ago, urdu, body, nice, who, me, many } from './ui.js';
+import { src } from './photos.js';
 
 let sel = null, only = 'all';
 const need = c => c.needs ? c.needs.split('\n').filter(Boolean) : [], mine = c => !!(c.pausedUntil || c.optedOut);
@@ -8,10 +9,12 @@ export const waits = c => !!c.open && !c.queued && !st.S.busy.includes(c.id);
 
 export function bubbles(list, busy) {
   let last = null, was = '';
-  const out = list.flatMap(m => {
+  // Photos of one property that went out together are shown together.
+  const rows = list.reduce((o, m) => { const l = o.at(-1); if (m.photo && l?.shots && l.status === m.status && l.refs[0] === m.refs[0]) l.shots.push(m.photo); else o.push(m.photo ? { ...m, shots: [m.photo] } : m); return o; }, []);
+  const out = rows.flatMap(m => {
     const side = m.who === 'customer' ? '' : m.who === 'you' ? '.out.you' : '.out', t = body(m), date = new Date(m.ts).toDateString(), head = m.who !== last || date !== was, first = date !== was; last = m.who; was = date;
     const why = m.who === 'assistant' && [m.questions?.length > 1 && `Answered ${m.questions.length} questions`, m.reason].filter(Boolean).join(' · ');
-    return [first && h('div.date', {}, date === new Date().toDateString() ? 'Today' : new Date(m.ts).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' })), h('div.m' + side, {}, m.who !== 'customer' && head && h('div.w', {}, m.who === 'you' ? 'You' : me()), h('div.bub' + (m.type === 'deleted' ? '.gone' : urdu(t) ? '.ur' : ''), { dir: 'auto' }, t),
+    return [first && h('div.date', {}, date === new Date().toDateString() ? 'Today' : new Date(m.ts).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' })), h('div.m' + side, {}, m.who !== 'customer' && head && h('div.w', {}, m.who === 'you' ? 'You' : me()), m.shots ? h('div.bub.pics', {}, m.shots.map(id => { const a = h('a', { href: src(id), target: '_blank' }, h('img', { src: src(id, true), alt: 'Photo of ' + m.refs[0], onerror: () => a.replaceWith(h('span', {}, 'Photo, since removed')) })); return a; }), m.text && h('p', {}, m.text)) : h('div.bub' + (m.type === 'deleted' ? '.gone' : urdu(t) ? '.ur' : ''), { dir: 'auto' }, t),
       h('small', {}, m.status === 'failed' ? h('b.bad', {}, 'Not delivered') : [clock(m.ts), m.refs?.map(r => h('a.refl', { href: '#properties/' + r }, r))]), why && h('small.why', {}, why))].filter(Boolean);
   });
   return busy ? [...out, h('div.typing', {}, h('i'), h('i'), h('i'), `${me()} is writing`)] : out;

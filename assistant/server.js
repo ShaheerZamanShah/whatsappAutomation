@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { Store, phone } from './lib/store.js';
 import { Knowledge } from './lib/knowledge.js';
 import { Engine } from './lib/engine.js';
-import { AI, MODELS, FIRST } from './lib/ai.js';
+import { AI, MODELS, MAKERS, FIRST } from './lib/ai.js';
 import { WhatsApp } from './lib/whatsapp.js';
 import { Properties } from './lib/properties.js';
 import { Importer } from './lib/importer.js';
@@ -20,7 +20,8 @@ const ROOT = dirname(fileURLToPath(import.meta.url)), PORT = Number(process.env.
 const E = process.env, PASSWORD = (E.PAGE_PASSWORD ?? '').trim(), ONLINE = !!(PASSWORD || E.RAILWAY_ENVIRONMENT_NAME || E.RAILWAY_ENVIRONMENT || E.FLY_APP_NAME || E.RENDER), READY = !ONLINE || PASSWORD.length >= 10;
 const DATA = E.DATA_DIR || E.RAILWAY_VOLUME_MOUNT_PATH || join(ROOT, 'data'), KEPT = !ONLINE || !!(E.DATA_DIR || E.RAILWAY_VOLUME_MOUNT_PATH);
 const store = new Store(DATA), knowledge = new Knowledge(E.KNOWLEDGE_DIR || join(ONLINE ? DATA : ROOT, 'knowledge')), door = new Door({ store, password: PASSWORD });
-const makeAI = keys => new AI({ keys, claudeBase: E.CLAUDE_BASE, groqBase: E.GROQ_BASE });
+const makeAI = (keys, signedIn = !!store.get('claudeSignIn')) => new AI({ keys, signedIn, claudeBase: E.CLAUDE_BASE, groqBase: E.GROQ_BASE, geminiBase: E.GEMINI_BASE });
+if (!MODELS[store.settings.model]) store.saveSettings({ model: FIRST });            // from before, when one AI was chosen for everything
 const properties = new Properties(store); properties.begin(knowledge);
 const engine = new Engine({
   store, knowledge, properties, log: (what, e) => console.log(new Date().toLocaleTimeString(), what, e?.message ?? e),
@@ -34,10 +35,9 @@ const importer = new Importer({ properties, settings: () => store.settings, ai: 
 const clamp = (v, lo, hi, d) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : d; };
 const line = (v, max = 80) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 const numbers = v => [...new Set((Array.isArray(v) ? v : []).map(phone).filter(n => n.length >= 8 && n.length <= 15))];
-const ready = p => !!store.get('ready ' + p);
 const ends = k => k ? '••••' + k.slice(-4) : null;
 
-const CHOICES = { tone: ['friendly', 'professional', 'respectful', 'direct'], length: ['short', 'medium', 'full'], emoji: ['none', 'few'], language: ['same', 'English', 'Roman Urdu', 'Urdu script'], vague: ['ask', 'show'] };
+const CHOICES = { tone: ['friendly', 'professional', 'respectful', 'direct'], length: ['short', 'medium', 'full'], emoji: ['none', 'few'], language: ['same', 'English', 'Roman Urdu', 'Urdu script'], vague: ['ask', 'show'], photos: [0, 2, 4, 6, 10] };
 const HANDLE = { unknown: ['stay', 'quiet', 'self'], discount: ['quiet', 'stay', 'self'], complaint: ['quiet', 'stay'], person: ['quiet', 'stay'], request: ['stay', 'quiet'], media: ['stay', 'quiet', 'self'] };
 
 function cleanSettings(b) {
@@ -56,7 +56,7 @@ function cleanSettings(b) {
   if (b.hours && typeof b.hours === 'object') { const h = b.hours, t = (v, d) => /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? v : d; out.hours = { on: !!h.on, when: h.when === 'outside' ? 'outside' : 'inside', from: t(h.from, now.hours.from), to: t(h.to, now.hours.to), days: Array.isArray(h.days) ? [0, 1, 2, 3, 4, 5, 6].filter(d => h.days.includes(d)) : now.hours.days }; }
   if ('catchUpMinutes' in b) out.catchUpMinutes = clamp(b.catchUpMinutes, 0, 1380, now.catchUpMinutes);
   if ('collect' in b) out.collect = (Array.isArray(b.collect) ? b.collect : []).map(r => line(r, 300)).filter(Boolean).slice(0, 20);
-  if (MODELS[b.model] && (b.model === now.model || ready(MODELS[b.model].provider))) out.model = b.model;
+  if (MODELS[b.model]) out.model = b.model;
   if ('waitSeconds' in b) out.waitSeconds = clamp(b.waitSeconds, 2, 60, now.waitSeconds);
   if ('pauseMinutes' in b) out.pauseMinutes = clamp(b.pauseMinutes, 5, 2880, now.pauseMinutes);
   if ('monthlyLimit' in b) out.monthlyLimit = clamp(b.monthlyLimit, 0, 100000, now.monthlyLimit);
@@ -68,13 +68,12 @@ function state() {
   const { keys, settings } = store, month = engine.month(), now = engine.now();
   const view = c => c && { id: c.id, name: c.name, phone: c.phone, needs: c.needs, summary: c.summary, optedOut: !!c.opted_out, pausedUntil: c.paused_until > now ? c.paused_until : 0, pausedBy: c.paused_by };
   return {
-    settings, models: Object.entries(MODELS).map(([id, m]) => ({ id, name: m.name, provider: m.provider, note: m.note, ready: ready(m.provider) })),
-    provider: MODELS[settings.model]?.provider ?? 'claude', groqLeft: engine.ai.limits,
-    keys: { groq: ends(keys.groq), claude: ends(keys.claude) || (store.get('claudeSignIn') ? 'signed in' : null), kapso: ends(keys.kapso) }, aiOK: ready(MODELS[settings.model]?.provider),
+    settings, models: Object.entries(MODELS).map(([id, m]) => ({ id, name: m.name, note: m.note })), ais: engine.ai.status(settings),
+    keys: { gemini: ends(keys.gemini), groq: ends(keys.groq), claude: ends(keys.claude) || (store.get('claudeSignIn') ? 'signed in' : null), kapso: ends(keys.kapso) }, aiOK: Object.keys(MAKERS).some(p => engine.ai.has(p)),
     sample: knowledge.pages().filter(p => p.sample).map(p => p.title), practised: !!store.get('practised'),
     lastSync: engine.lastSync, problems: Object.entries(engine.problems).map(([k, v]) => ({ where: k, ...v })),
     month: { sent: store.sentSince(month), cost: store.spend(month) },
-    online: ONLINE, awake: engine.awake(now), props: { n: properties.all().length, open: properties.all().filter(p => p.status === 'available').length, sample: properties.all().filter(p => p.sample).length, at: properties.all().reduce((n, p) => Math.max(n, p.updated), 0) }, import: importer.view(),
+    online: ONLINE, awake: engine.awake(now), props: { n: properties.all().length, open: properties.all().filter(p => p.status === 'available').length, sample: properties.all().filter(p => p.sample).length, photos: properties.all().reduce((n, p) => n + p.photos.length, 0), at: properties.all().reduce((n, p) => Math.max(n, p.updated), 0) }, import: importer.view(),
     chats: store.chats().map(c => ({ ...view(c), open: engine.unanswered(c.id), queued: store.waiting(c.id).length > 0, last: { text: c.last_text, type: c.last_type, who: c.last_who, ts: c.last_ts } })),
     practice: view(store.chat('practice')) ?? null, busy: [...engine.busy], now
   };
@@ -89,6 +88,8 @@ const api = {
   'POST properties/remove': b => { properties.remove([b.ids].flat()); return {}; },
   'POST properties/samples': () => ({ removed: properties.removeSamples() }),
   'POST properties/status': b => { for (const id of [b.ids].flat()) { const p = properties.get(id); if (p) properties.save({ ...p, status: b.status }, p.id); } return {}; },
+  'POST photos': b => properties.addPhoto(b.property, b.data, b.small),
+  'POST photos/keep': b => { properties.keepPhotos(b.property, b.ids); return {}; },
   'POST import': b => importer.start(b),
   'GET import': () => importer.drafts() ?? {},
   'POST import/cancel': () => { importer.cancel(); return {}; },
@@ -102,15 +103,15 @@ const api = {
   'POST knowledge': b => ({ file: knowledge.save(b) }),
   'POST knowledge/remove': b => { knowledge.remove(String(b.file)); return {}; },
   'POST ai': async b => {
-    const p = b.provider === 'groq' ? 'groq' : 'claude', key = String(b.key ?? '').trim(), now = store.settings.model;
-    if (/^sk-ant-/.test(key) && p === 'groq') throw new Error('That is a Claude key. Choose Claude above, or paste a Groq key, which starts with gsk_.');
-    if (/^gsk_/.test(key) && p === 'claude') throw new Error('That is a Groq key. Choose Groq above and paste it there.');
+    const p = MAKERS[b.provider] ? b.provider : 'claude', key = String(b.key ?? '').trim(), looks = /^sk-ant-/.test(key) ? 'claude' : /^gsk_/.test(key) ? 'groq' : /^AIza/.test(key) ? 'gemini' : '';
+    if (b.remove) { store.saveKeys({ [p]: undefined }); if (p === 'claude') store.set('claudeSignIn', false); engine.problem('ai'); engine.connect(); return {}; }
     if (/^xai-/.test(key)) throw new Error('That key is for Grok, a different company. A Groq key comes from console.groq.com and starts with gsk_.');
-    const model = MODELS[now]?.provider === p ? now : FIRST[p];
-    await makeAI({ ...store.keys, ...(key && { [p]: key }) }).check(model);
+    if (looks && looks !== p) throw new Error(`That is a ${MAKERS[looks]} key. Paste it under ${MAKERS[looks]}.`);
+    if (!key && p !== 'claude') throw new Error(`Paste your ${MAKERS[p]} key first.`);
+    await makeAI({ ...store.keys, ...(key && { [p]: key }) }, p === 'claude').check(p, store.settings);
     if (key) store.saveKeys({ [p]: key });
     if (p === 'claude') store.set('claudeSignIn', !key && !store.keys.claude);
-    store.set('ready ' + p, true); store.saveSettings({ model }); engine.problem('ai'); engine.connect();
+    engine.problem('ai'); engine.connect(p);
     return {};
   },
   'POST kapso': async b => {
@@ -142,7 +143,7 @@ const api = {
 function pick(n) { store.saveSettings({ phoneNumberId: n.id, phoneLabel: n.label }); store.set('live', 0); engine.seen.clear(); engine.connect(); }
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml' };
-const BIG = new Set(['/api/import', '/api/copy']), HOSTS = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`]);
+const BIG = new Set(['/api/import', '/api/copy', '/api/photos']), HOSTS = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`]);
 
 const server = http.createServer(async (req, res) => {
   const send = (code, body, type = 'application/json', more = {}) => {
@@ -167,6 +168,13 @@ const server = http.createServer(async (req, res) => {
       const arg = req.method === 'POST' ? await read(BIG.has(url.pathname) ? 28e6 : 2e6) : url.searchParams;
       if (!arg) return send(413, '{"error":"This file is too big. The limit is 20 MB."}');
       try { return send(200, JSON.stringify(await fn(arg) ?? {})); } catch (e) { return send(400, JSON.stringify({ error: e.message })); }
+    }
+    // A photo of a property, for this page only. Its name never changes hands, so the browser may keep it.
+    const shot = url.pathname.match(/^\/photo\/([\w-]{12})(\/small)?$/);
+    if (shot) {
+      if (!door.open(req) || !['same-origin', undefined].includes(req.headers['sec-fetch-site'])) return send(401, 'Sign in first.', 'text/plain');
+      const row = properties.photo(shot[1], !!shot[2]); if (!row) return send(404, 'Not found', 'text/plain');
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=2592000, immutable', 'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin', 'Content-Length': row.data.length }); return res.end(row.data);
     }
     const name = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
     if (!/^[\w-]+\.(html|css|js|svg)$/.test(name)) return send(404, 'Not found', 'text/plain');

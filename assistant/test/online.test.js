@@ -8,7 +8,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import { A, B, wait, until, setup } from './setup.js';
-import { fakeKapso, fakeGroq } from './fake.js';
+import { fakeKapso, fakeGroq, fakeGemini } from './fake.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..'), PASS = 'a-long-test-password';
 let port = 4600 + Math.floor(Math.random() * 300);
@@ -92,4 +92,24 @@ test('two copies at once: you are warned, and this one steps back in that chat',
   const x = await setup(t, { live: Date.now() - 60e3 }), other = (to, body, ago) => { x.kapso.owner(to, body, { ago }); x.kapso.list.at(-1).kapso.origin = 'cloud_api'; };
   other(B, 'From the old copy, before the move', 5 * 60e3); await until(() => x.store.history(B).length); assert.equal(x.store.history(B)[0].who, 'assistant'); assert.equal(x.engine.problems.twin, undefined); assert.equal(x.store.chat(B).paused_until, 0);
   other(A, 'From another copy, now', 0); await until(() => x.engine.problems.twin); assert.match(x.engine.problems.twin.text, /only one switched on/); assert.ok(x.store.chat(A).paused_until > Date.now());
+});
+
+test('photos: only for someone signed in, only real photos, and gone with the property', async t => {
+  const x = await host(t); await x.enter(); const jpg = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 9, 9]).toString('base64'), { id } = await x.api('properties', { p: { type: 'house', area: 'Johar Town', price: 42000000 } });
+  const a = await x.api('photos', { property: id, data: jpg, small: jpg }), b = await x.api('photos', { property: id, data: jpg, small: jpg }); const look = (path, h = { cookie: x.cookie }) => fetch(x.url + '/photo/' + path, { headers: h });
+  const r = await look(a.id); assert.deepEqual([r.status, r.headers.get('content-type'), r.headers.get('cross-origin-resource-policy')], [200, 'image/jpeg', 'same-origin']); assert.equal(Buffer.from(await r.arrayBuffer()).toString('base64'), jpg); assert.equal((await look(a.id + '/small')).status, 200);
+  assert.equal((await look(a.id, {})).status, 401); assert.equal((await look(a.id, { cookie: x.cookie, 'sec-fetch-site': 'cross-site' })).status, 401); assert.equal((await look('AAAAAAAAAAAA')).status, 404);
+  assert.equal((await x.raw('photos', { property: id, data: jpg, small: jpg }, { cookie: '' })).status, 401); await assert.rejects(x.api('photos', { property: id, data: 'PHN2Zz4=', small: jpg }), /could not be read/);
+  await x.api('photos/keep', { property: id, ids: [b.id, a.id] }); assert.deepEqual((await x.api('properties')).list[0].photos, [b.id, a.id]); assert.equal((await x.api('state')).props.photos, 2); assert.deepEqual((await x.api('copy')).properties[0].photos, [b.id, a.id]);
+  await x.api('photos/keep', { property: id, ids: [b.id] }); assert.equal((await look(a.id)).status, 404);
+});
+
+test('keys: Gemini is added, checked, kept out of sight and removed, and a key in the wrong box is caught', async t => {
+  const gemini = await fakeGemini(() => ({})); t.after(() => gemini.close()); const x = await host(t, { env: { vars: { GEMINI_BASE: gemini.base } } }); await x.enter(); const raw = async (...b) => { const r = await x.raw(...b); return [r.status, await r.text()]; }, states = async () => (await x.api('state')).ais.map(a => a.state).join();
+  assert.equal((await x.api('state')).aiOK, false); assert.equal(await states(), 'off,off,off');
+  assert.match((await raw('ai', { provider: 'gemini', key: 'AIza_wrong' }))[1], /did not accept the Gemini key/); assert.equal(await states(), 'off,off,off');
+  for (const [provider, key, says] of [['gemini', 'gsk_good', /That is a Groq key\. Paste it under Groq/], ['groq', 'sk-ant-1', /That is a Claude key/], ['claude', 'AIza_good', /That is a Gemini key/], ['gemini', '', /Paste your Gemini key first/]]) assert.match((await raw('ai', { provider, key }))[1], says);
+  await x.api('ai', { provider: 'groq', key: 'gsk_good' }); assert.equal(await states(), 'off,now,off'); await x.api('ai', { provider: 'gemini', key: 'AIza_good' }); assert.equal(await states(), 'now,next,off');
+  const s = await x.api('state'); assert.equal(s.aiOK, true); assert.equal(s.keys.gemini, '••••good'); assert.ok(!JSON.stringify(s).includes('AIza_good'));
+  await x.api('ai', { provider: 'gemini', remove: true }); assert.equal(await states(), 'off,now,off'); assert.equal((await x.api('state')).keys.gemini, null);
 });
