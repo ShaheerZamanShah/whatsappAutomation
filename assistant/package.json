@@ -6,7 +6,7 @@
   "description": "Answers WhatsApp messages on your own number and steps aside when you reply yourself.",
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning server.js --open",
-    "test": "node --disable-warning=ExperimentalWarning --test test/engine.test.js test/pages.test.js test/photos.test.js test/areas.test.js test/ais.test.js test/online.test.js"
+    "test": "node --disable-warning=ExperimentalWarning --test test/engine.test.js test/pages.test.js test/photos.test.js test/areas.test.js test/ais.test.js test/speed.test.js test/online.test.js"
   },
   "engines": { "node": "24.x" },
   "dependencies": { "@anthropic-ai/sdk": "^1.21.0" }

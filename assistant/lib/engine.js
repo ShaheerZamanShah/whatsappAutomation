@@ -1,12 +1,15 @@
 // Decides what happens to every message: wait, answer, step aside, or tell the owner.
 import { phone } from './store.js';
 import { caption } from './retrieve.js';
-import { noPhotos } from './ai.js';
+import { noPhotos, Stopped } from './ai.js';
 
 const MIN = 60e3, HOUR = 60 * MIN;
 const STOP = /^(stop|unsubscribe|stop (messages?|replies)|band kar(o|en|ein|do)|بند کر(و|یں|دیں)?)[.! ]*$/i;
 const START = /^(start|shuru|shuru kar(o|en|ein)|شروع)[.! ]*$/i;
 const ACK = /^(ok(ay|k)?|k|thanks?( you)?|thx|shukriya|shukria|jazak ?allah.*|ji+|jee+|han|haan|theek( hai| he)?|thik( hai)?|acha|great|done|noted|شکریہ|ٹھیک ہے|جی|اچھا|[\p{Extended_Pictographic}‍️\s])+[.! ]*$/iu;
+// What people write before the real message, and messages that stop in the middle of a sentence.
+const HELLO = /^(hi+|hey+|hello+|hy|slm|sala+m|a\.?o\.?a|a?ss?ala+m.{0,28}|السلام علیکم.*|سلام|good (morning|evening|afternoon)|bhai|sir|madam|dear|listen|suni(ye|ay|en))[\s.!,]*$/i, OPEN = /([,:&-]|\.\.\.?|…|(^|\s)(and|or|for|with|to|the|a|aur|ya|ka|ke|ki|اور|یا|کا|کے|کی))\s*$/i;
+const bare = t => String(t ?? '').replace(/[^\p{L}\p{N}]/gu, '') || String(t ?? '').trim();      // to recognise our own text even when WhatsApp lists it with other spaces or signs
 const LATE = 'Wrote while the assistant was off', LEFT = 'Still waiting for your reply', SOFT = new Set([LATE, LEFT]);      // reminders, replaced by anything more exact
 const STOPPED = 'Theek hai, aap ko yahan automatic replies nahi aayenge.\nYou will not get automatic replies here any more. Send START to turn them back on.';
 const STARTED = 'Automatic replies are back on. Aap kya jaanna chahte hain?';
@@ -14,39 +17,47 @@ const STARTED = 'Automatic replies are back on. Aap kya jaanna chahte hain?';
 export class Engine {
   constructor({ store, knowledge, properties = { all: () => [] }, makeAI, makeWhatsApp, log = () => {}, speed = 1 }) {
     Object.assign(this, { store, knowledge, properties, log, speed });
-    this.handed = new Set();
+    this.handed = new Set(); this.turns = {};
     this.makeAI = makeAI; this.makeWhatsApp = makeWhatsApp;
+    this.read = new Map(); this.thinking = new Map(); this.flying = new Map(); this.active = 0;
     this.seen = new Set(); this.busy = new Set(); this.tries = new Map(); this.attempts = new Map(); this.problems = {};
     this.queue = Promise.resolve(); this.lastSync = 0; this.fails = 0;
-    const last = store.get('sending'); if (last) this.attempts.set(last.chat, [last]);                  // a reply that was going out when the program was cut off
+    for (const x of [store.get('sending')].flat().filter(Boolean)) this.attempts.set(x.chat, [...(this.attempts.get(x.chat) ?? []), x]);      // replies that were going out when the program was cut off
     this.connect();
   }
 
   connect(fresh) {                  // fresh: the AI whose key was just checked
     const { keys, settings } = this.store, ai = this.makeAI(keys);
     this.ai = this.ai ? ai.keep(this.ai, fresh) : ai;
-    this.wa = keys.kapso && settings.phoneNumberId ? this.makeWhatsApp(keys.kapso, settings.phoneNumberId) : null;
+    this.wa = keys.kapso && settings.phoneNumberId ? this.makeWhatsApp(keys.kapso, settings.phoneNumberId) : null; this.read.clear();
   }
 
   now() { return Date.now() + (this.wa?.skew ?? 0); }
   month() { const d = new Date(this.now() + 5 * HOUR); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth()) - 5 * HOUR; }      // Pakistan time, wherever this runs
   // One at a time, so a reply and a fresh check for your own messages can never overlap.
   lock(fn) { const run = this.queue.then(fn, fn); this.queue = run.catch(() => {}); return run; }
+  // Within one chat, two replies can never overlap. Always taken before the lock above, never inside it.
+  turn(id, fn) { const run = (this.turns[id] ?? Promise.resolve()).then(fn, fn), end = run.catch(() => {}).then(() => { if (this.turns[id] === end) delete this.turns[id]; }); this.turns[id] = end; return run; }
   sleep(ms) { return new Promise(r => setTimeout(r, ms * this.speed)); }
   problem(where, text) { if (text) this.problems[where] = { text, at: Date.now() }; else delete this.problems[where]; }
 
   start() {
     this.running = true;
     const loop = async (fn, every) => { while (this.running) { try { await fn(); } catch (e) { this.log('error', e); } await this.sleep(every()); } };
-    loop(() => this.sync(), () => this.fails ? Math.min(60e3, 3000 * 2 ** this.fails) : 3000);
-    loop(() => { this.sweep(); this.work(); }, () => 500);
+    loop(() => this.sync(), () => this.pace());
+    loop(() => { this.sweep(); this.work(); }, () => 200);
+  }
+  // How long until WhatsApp is looked at again: soonest while someone is chatting. Kapso allows 100 calls a minute, so it slows down before they run out.
+  pace() {
+    if (this.fails) return Math.min(60e3, 3000 * 2 ** this.fails);
+    const left = this.wa?.left ?? 100; return left < 15 ? 5000 : left < 40 ? 2500 : Date.now() - this.active < 10 * MIN ? 800 : 1500;
   }
   stop() { this.running = false; }
 
   /* ---------- reading WhatsApp ---------- */
 
   async sync() {
-    if (!this.wa || this.store.settings.mode === 'off') return;
+    if (!this.wa || this.store.settings.mode === 'off') { this.read.clear(); return; }
     try { await this.lock(() => this.pull()); this.fails = 0; this.lastSync = Date.now(); this.problem('whatsapp'); if (Date.now() - (this.problems.twin?.at ?? Infinity) > HOUR) this.problem('twin'); }
     catch (e) { this.fails++; if (this.fails > 1 || !e.retry) this.problem('whatsapp', e.message); this.log('sync', e.message); }
   }
@@ -64,6 +75,11 @@ export class Engine {
     for (const m of fresh.reverse()) this.take(m);
   }
 
+  // The earlier part of a chat, fetched once. After that the regular look at WhatsApp brings everything new.
+  known(chat) {
+    if (!this.read.has(chat.id)) { const p = this.patient(() => this.lock(() => this.refresh(chat))); this.read.set(chat.id, p); p.catch(() => this.read.delete(chat.id)); }
+    return this.read.get(chat.id);
+  }
   // The last messages of one chat, straight from WhatsApp, so replies always use the full picture.
   async refresh(chat) {
     if (!this.wa || chat.kind !== 'wa' || !chat.conversation) return;
@@ -94,19 +110,22 @@ export class Engine {
     const why = this.allowed(id);
     if (why || (s.wasSent(m.id) && m.dir === 'out')) { this.remember(m.id); return; }   // people the assistant doesn't handle are never saved
 
+    if (m.dir === 'out' && m.origin !== 'business_app' && this.flying.has(id)) return;      // most likely the reply that is going out right now. Once it is confirmed, the next look knows it.
+
     const now = this.now(), chat = s.openChat({ id, name: m.name, phone: m.phone, userId: m.userId, conversation: m.conversation });
     if (m.dir === 'in') {
       const live = m.ts >= s.get('live', 0), age = now - m.ts, fresh = live && (age <= 20 * MIN || (age <= Math.min(23 * HOUR, s.settings.catchUpMinutes * MIN) && !ACK.test(m.text)));
       s.addMessage({ id: m.id, chat: id, ts: m.ts, received: Date.now(), who: 'customer', type: m.type, text: m.text, status: m.status, waiting: fresh });
+      if (fresh) { this.active = Date.now(); if ((this.tries.get(id) ?? 0) < 2) this.thinking.get(id)?.abort(); }      // they wrote more, so the answer being thought up is already out of date
       if (live && !fresh && now - m.ts < 24 * HOUR && chat.paused_until <= now && !ACK.test(m.text) && m.type !== 'sticker') this.flag(id, LATE, true);
       return;
     }
-    const ours = m.origin !== 'business_app' && this.tried(id).find(a => !a.id && (a.type ?? 'text') === m.type && (m.type === 'image' || a.text === m.text) && Math.abs(now - a.at) < 5 * MIN);
+    const ours = m.origin !== 'business_app' && this.tried(id).find(a => !a.id && (a.type ?? 'text') === m.type && (m.type === 'image' || bare(a.text) === bare(m.text)) && Math.abs(now - a.at) < 5 * MIN);
     const machine = !ours && m.origin === 'cloud_api', before = machine && m.ts < s.get('live', 0);      // sent by a program, but not by this one
     s.addMessage({ id: m.id, chat: id, ts: m.ts, received: Date.now(), who: ours || before ? 'assistant' : 'you', type: m.type, text: m.text, status: m.status, meta: ours?.meta });
     if (before) return;                                                                                // from the time another copy looked after this number
     if (machine) this.problem('twin', 'Another copy of the assistant, or another tool in Kapso, is also writing to your customers. Keep only one switched on, or people get two answers.');
-    if (ours) { s.markSent(m.id, m.ts); ours.id = m.id; if (m.type !== 'image') s.settle(s.waiting(id).filter(x => x.ts <= m.ts).map(x => x.id)); } else this.ownerReplied(id, m.ts);
+    if (ours) { s.markSent(m.id, m.ts); ours.id = m.id; if (m.type !== 'image') s.settle(ours.answers ?? s.waiting(id).filter(x => x.ts <= m.ts).map(x => x.id)); } else this.ownerReplied(id, m.ts);
   }
 
   remember(id) { this.seen.add(id); if (this.seen.size > 5000) this.seen = new Set([...this.seen].slice(-2500)); }
@@ -178,23 +197,31 @@ export class Engine {
     for (const id of this.store.waitingChats()) {
       if (this.busy.has(id)) continue;
       const chat = this.store.chat(id), list = this.store.waiting(id), gate = this.gate(chat);
-      if (gate) { this.store.settle(list.map(m => m.id)); continue; }
+      if (gate) { this.store.settle(list.map(m => m.id)); this.tries.delete(id); continue; }
       if (chat.kind === 'wa' && !this.awake()) { if (this.now() - list.at(-1).ts > 23 * HOUR) { this.store.settle(list.map(m => m.id)); this.flag(id, LEFT, true); } continue; }   // answered when the assistant's hours begin
-      const now = Date.now(), last = list.at(-1), s = this.store.settings, said = last.text ?? '';
-      // A long message or a finished question is usually everything, so there is less reason to wait for more.
-      const quiet = (chat.kind === 'sim' ? 1 : s.waitSeconds * (list.length === 1 && (said.length > 90 || /[?؟]\s*$/.test(said)) ? 0.6 : 1)) * 1000 * this.speed;
+      if (chat.kind === 'wa') this.known(chat);
+      // A finished message is answered soon. If they do write more, the answer starts again, and from then on she lets them finish first.
+      const now = Date.now(), last = list.at(-1), most = (chat.kind === 'sim' ? 1 : this.store.settings.waitSeconds) * 1000 * this.speed;
+      const quiet = most * (chat.kind === 'sim' ? 1 : this.tries.has(id) ? 3 / 4 : this.finished(id, list) ? 1 / 4 : 1 / 2), age = m => Math.max(now - m.received, this.now() - m.ts - 1000);      // WhatsApp's times are whole seconds
       const hearing = list.some(m => m.type === 'audio' && !m.text && now - m.received < 25e3 * this.speed);   // voice notes take a moment to turn into text
-      if (hearing || (now - last.received < quiet && now - list[0].received < quiet * 5)) continue;
+      if (hearing || (age(last) < quiet && age(list[0]) < most * 4)) continue;
       this.busy.add(id);
       this.answer(id).catch(e => { this.log('answer', e); this.store.settle(list.map(m => m.id)); this.flag(id, 'The assistant could not answer: ' + e.message); })
         .finally(() => { this.busy.delete(id); if (!this.store.waiting(id).length) this.handed.delete(id); });
     }
   }
 
+  // Is this everything they want to say for now?
+  finished(id, list) {
+    const m = list.at(-1), said = (m.text ?? '').trim(); if (m.type !== 'text' || list.length > 2 || HELLO.test(said) || OPEN.test(said)) return false;
+    if (said.length > 60 || /[?؟.!۔]$/.test(said) || said.split(/\s+/).length > 2) return true;
+    const before = this.store.history(id, 6).findLast(x => x.who !== 'customer'); return before?.who === 'assistant' && /[?؟]\s*$/.test(before.text);       // "Lahore" after "Which city?"
+  }
+
   async answer(id) {
     const s = this.store, cfg = s.settings;
     let chat = s.chat(id);
-    if (chat.kind === 'wa') await this.patient(() => this.lock(() => this.refresh(chat)));
+    if (chat.kind === 'wa') await this.known(chat);
     chat = s.chat(id);
     const batch = s.waiting(id), ids = new Set(batch.map(m => m.id));
     if (!batch.length || this.gate(chat)) return;
@@ -211,25 +238,27 @@ export class Engine {
       this.wa.typing(batch.at(-1).id).catch(() => {});
     }
 
-    const knowledge = this.knowledge.pages();
-    let out;
+    const knowledge = this.knowledge.pages(), stop = new AbortController(), began = Date.now();
+    let out; this.thinking.set(id, stop);
     try {
-      out = await this.patient(() => this.ai.reply({ settings: cfg, knowledge, properties: this.properties.all(), messages: s.history(id, 60), waiting: batch, name: chat.name, now: this.now(), patient: fn => this.patient(fn), handed: this.handed.has(id), passed: chat.needs?.split('\n').filter(x => !SOFT.has(x)).join('; ') }));
+      out = await this.patient(() => this.ai.reply({ signal: stop.signal, settings: cfg, knowledge, properties: this.properties.all(), messages: s.history(id, 60), waiting: batch, name: chat.name, now: this.now(), patient: fn => this.patient(fn), handed: this.handed.has(id), passed: chat.needs?.split('\n').filter(x => !SOFT.has(x)).join('; ') }));
       this.problem('ai'); s.spend(this.month(), out.cost);
-    } catch (e) { this.problem('ai', e.message); throw e; }
+    } catch (e) { if (!(e instanceof Stopped)) { this.problem('ai', e.message); throw e; } } finally { this.thinking.delete(id); }
+    if (stop.signal.aborted) { this.tries.set(id, (this.tries.get(id) ?? 0) + 1); return; }                 // start again with everything they said
+    const thought = Date.now() - began;
     if (out.photos?.length) await this.upload(this.choose(id, out.photos, batch[0].id), chat);       // before taking the lock, so other chats don't wait for it
 
-    await this.patient(() => this.lock(async () => {
-      if (chat.kind === 'wa') await this.pull();                       // did you reply, or did they write more, while the AI was thinking?
-      if (this.gate(s.chat(id))) return;
+    await this.patient(() => this.turn(id, async () => {
+      if (chat.kind === 'wa') await this.lock(() => this.pull());      // did you reply, or did they write more, while the AI was thinking?
+      if (this.gate(s.chat(id))) { this.tries.delete(id); return; }
       const n = this.tries.get(id) ?? 0;
       if (n < 2 && s.waiting(id).some(m => !ids.has(m.id))) { this.tries.set(id, n + 1); return; }   // start again with everything they said
       this.tries.delete(id);
       if (out.summary) s.patchChat(id, { summary: out.summary });
       const about = [...new Set(out.refs.map(r => r.toUpperCase()))].filter(r => this.properties.all().some(p => p.ref.toUpperCase() === r));
-      const meta = { reason: out.reason, action: out.action, ...(about.length && { refs: about }), ...(out.near && { near: out.near }), ...(out.questions.length > 1 && { questions: out.questions }), ...(out.request && { request: out.request, missing: out.missing.length }) };
+      const last = batch.at(-1).ts, meta = { took: () => this.now() - last, reason: out.reason, action: out.action, ...(about.length && { refs: about }), ...(out.near && { near: out.near }), ...(out.questions.length > 1 && { questions: out.questions }), ...(out.request && { request: out.request, missing: out.missing.length }) };
       if (out.photos?.length) await this.showPhotos(id, out, batch[0].id);
-      if (out.reply) await this.deliver(id, out.reply, meta);
+      if (out.reply) { await this.deliver(id, out.reply, meta, ids); if (chat.kind === 'wa') this.log('replied', `after ${((this.now() - last) / 1000).toFixed(1)} s, the AI took ${(thought / 1000).toFixed(1)} s (${out.by ?? ''})`); }
       s.settle(ids);
       if (out.action === 'answer' && SOFT.has(s.chat(id).needs)) s.patchChat(id, { needs: null, needs_at: null });
       if (out.action === 'handover') {
@@ -239,6 +268,7 @@ export class Engine {
       if (out.team && cfg.handle.unknown !== 'self') { const text = 'They were told you will check: ' + out.team; if (cfg.handle.unknown === 'stay') this.flag(id, text); else this.hold(id, text); }
       if (out.action === 'personal') this.hold(id, 'Looks personal, so nothing was sent', true);
     }));
+    if (cfg.photos > 0 && this.wa?.left > 50) this.upload(this.choose(id, out.refs, ''), chat).catch(() => {});      // they may ask for photos of these next, so those are made ready now
   }
 
   hold(id, reason, quiet = false) {
@@ -246,27 +276,28 @@ export class Engine {
     this.flag(id, reason, quiet);
   }
 
-  say(id, text, ids, meta) { return this.patient(() => this.lock(async () => { if (this.gate(this.store.chat(id))) return; await this.deliver(id, text, meta); this.store.settle(ids); })); }
+  say(id, text, ids, meta) { return this.patient(() => this.turn(id, async () => { if (this.gate(this.store.chat(id))) return; await this.deliver(id, text, meta, ids); this.store.settle(ids); })); }
 
-  async deliver(id, text, meta) {
+  async deliver(id, text, meta, ids) {                 // ids: the messages this is the answer to
     const s = this.store, chat = s.chat(id), ts = this.now();
     let mid = `sim.${ts}.${Math.random().toString(36).slice(2, 8)}`;
     if (chat.kind === 'wa') {
       const before = this.tried(id).find(a => a.text === text && (a.type ?? 'text') === 'text');
       if (before) {                                                       // an earlier try may have gone out even though it reported an error
-        await this.pull(); this.attempts.set(id, this.tried(id).filter(a => a !== before));
+        await this.lock(() => this.pull()); this.attempts.set(id, this.tried(id).filter(a => a !== before));
         if (before.id) return;
       }
-      mid = await this.sending(id, { type: 'text', text }, () => this.wa.send(chat, text));
-      s.markSent(mid, ts);
+      mid = await this.sending(id, { type: 'text', text, answers: [...ids] }, () => this.wa.send(chat, text));
     }
-    s.addMessage({ id: mid, chat: id, ts, received: Date.now(), who: 'assistant', type: 'text', text, status: 'sent', meta });
+    s.addMessage({ id: mid, chat: id, ts, received: Date.now(), who: 'assistant', type: 'text', text, status: 'sent', meta: { ...meta, took: chat.kind === 'wa' ? meta?.took?.() : undefined } });
   }
   tried(id) { return (this.attempts.get(id) ?? []).filter(a => this.now() - a.at < 5 * MIN); }
   // Remembers what is going out until WhatsApp confirms it, so its copy in the chat is never taken for a message of yours.
   async sending(id, what, go) {
-    const mine = { ...what, at: this.now(), id: null }; this.attempts.set(id, [...this.tried(id), mine]); this.store.set('sending', { ...mine, chat: id });
-    const mid = await go(); this.attempts.set(id, this.tried(id).filter(a => a !== mine)); this.store.set('sending', null); return mid;
+    const mine = { ...what, at: this.now(), id: null }, note = () => this.store.set('sending', [...this.attempts].flatMap(([chat]) => this.tried(chat).filter(a => !a.id).map(a => ({ ...a, chat }))));
+    this.attempts.set(id, [...this.tried(id), mine]); note(); this.flying.set(id, (this.flying.get(id) ?? 0) + 1);
+    try { const mid = await go(); this.store.markSent(mid, mine.at); this.attempts.set(id, this.tried(id).filter(a => a !== mine)); note(); return mid; }
+    finally { const n = this.flying.get(id) - 1; if (n) this.flying.set(id, n); else this.flying.delete(id); }
   }
 
   /* ---------- photos ---------- */
@@ -296,10 +327,10 @@ export class Engine {
     let mid = `sim.${ts}.${Math.random().toString(36).slice(2, 8)}`;
     if (chat.kind === 'wa') for (let again = false; ; again = true) {
       const media = JSON.parse(this.properties.photo(x.photo)?.media ?? 'null')?.id; if (!media) return false;
-      try { mid = await this.sending(id, { type: 'image', text: x.text, meta }, () => this.wa.sendPhoto(chat, media, x.text)); s.markSent(mid, ts); break; }
+      try { mid = await this.sending(id, { type: 'image', text: x.text, meta }, () => this.wa.sendPhoto(chat, media, x.text)); break; }
       catch (e) {
         this.log('photo', e); const mine = this.tried(id).findLast(a => a.meta === meta);
-        if (e.retry) { await this.sleep(1500); await this.pull().catch(() => {}); return !!mine?.id; }          // unclear: look in the chat, and never send it twice
+        if (e.retry) { await this.sleep(1500); await this.lock(() => this.pull()).catch(() => {}); return !!mine?.id; }          // unclear: look in the chat, and never send it twice
         this.attempts.set(id, this.tried(id).filter(a => a !== mine)); if (again) return false;
         await this.upload([x], chat, true);                                                        // WhatsApp may have dropped the uploaded copy
       }
@@ -311,7 +342,7 @@ export class Engine {
     for (let i = 0, waited = 0; ;) {
       try { return await fn(); } catch (e) {
         if (!e.retry || (e.wait ? waited > 180e3 : i >= tries)) throw e;
-        const wait = e.wait || [2000, 8000, 20000][i++]; if (e.wait) waited += wait;
+        const wait = e.wait || [1000, 6000, 20000][i++]; if (e.wait) waited += wait;
         this.log('retry', e.message); await this.sleep(wait);
       }
     }
@@ -341,11 +372,11 @@ export class Engine {
     if (chat.kind !== 'wa') return this.practise(text, 'you');
     if (!this.wa) throw new Error('WhatsApp is not connected yet.');
     if (this.now() - s.lastFrom(id, 'customer') > 24 * HOUR) throw new Error('Their last message is more than 24 hours old, so WhatsApp only lets you write from your phone.');
-    await this.lock(async () => {
+    await this.turn(id, () => this.lock(async () => {
       const ts = this.now(); let mid;
       try { mid = await this.wa.send(chat, text); } catch (e) { if (e.retry) await this.pull().catch(() => {}); throw new Error(e.retry ? 'WhatsApp did not answer. Check the chat before you send it again.' : 'Not sent. ' + e.message); }
       s.markSent(mid, ts); s.addMessage({ id: mid, chat: id, ts, received: Date.now(), who: 'you', type: 'text', text, status: 'sent' }); this.ownerReplied(id, ts);
-    });
+    }));
   }
 
   // Everyone whose last message has no reply yet, read straight from WhatsApp. Used before switching the assistant on.

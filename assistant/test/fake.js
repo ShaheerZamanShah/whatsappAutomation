@@ -36,6 +36,7 @@ export async function fakeKapso({ numberId = '111', mine = '923000000001' } = {}
       const id = 'wamid.api' + ++k.n;
       k.sent.push({ id, to: body.to ?? body.recipient, ...(body.type === 'image' ? { photo: body.image.id, text: body.image.caption ?? '' } : { text: body.text.body }) });
       add({ id, timestamp: stamp(), type: body.type, to: body.to, [body.type]: body[body.type] }, { direction: 'outbound', status: 'sent', origin: 'cloud_api', whatsapp_conversation_id: conv(body.to) });
+      if (k.twist && body.type === 'text') k.list.at(-1).text = { body: k.twist(body.text.body) };                 // the list shows it a little differently
       if (k.slow) await new Promise(r => setTimeout(r, k.slow));                                    // it went out, but the confirmation takes a while
       if (f) return out(f.status, { error: { message: 'Something went wrong', code: 131000 } });   // it went out, but reported an error
       return out(200, { messaging_product: 'whatsapp', contacts: [], messages: [{ id }] });

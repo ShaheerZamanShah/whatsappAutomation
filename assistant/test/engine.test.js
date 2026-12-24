@@ -19,7 +19,7 @@ test('answers a customer, with typing shown and the request Claude expects', asy
 });
 
 test('several short messages get one reply', async t => {
-  const x = await setup(t, { settings: { waitSeconds: 10 } });
+  const x = await setup(t, { settings: { waitSeconds: 25 } });
   x.kapso.customer(A, 'Salam'); await wait(90); x.kapso.customer(A, 'ghar chahiye'); await wait(90); x.kapso.customer(A, 'DHA mein');
   await until(() => x.kapso.sent.length); await wait(400);
   assert.equal(x.kapso.sent.length, 1); assert.equal(x.claude.calls.length, 1);

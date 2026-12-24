@@ -72,7 +72,7 @@ function state() {
     keys: { gemini: ends(keys.gemini), groq: ends(keys.groq), claude: ends(keys.claude) || (store.get('claudeSignIn') ? 'signed in' : null), kapso: ends(keys.kapso) }, aiOK: Object.keys(MAKERS).some(p => engine.ai.has(p)),
     sample: knowledge.pages().filter(p => p.sample).map(p => p.title), practised: !!store.get('practised'),
     lastSync: engine.lastSync, problems: Object.entries(engine.problems).map(([k, v]) => ({ where: k, ...v })),
-    month: { sent: store.sentSince(month), cost: store.spend(month) },
+    month: { sent: store.sentSince(month), cost: store.spend(month), usual: store.usual() },
     online: ONLINE, awake: engine.awake(now), props: { n: properties.all().length, open: properties.all().filter(p => p.status === 'available').length, sample: properties.all().filter(p => p.sample).length, photos: properties.all().reduce((n, p) => n + p.photos.length, 0), at: properties.all().reduce((n, p) => Math.max(n, p.updated), 0) }, import: importer.view(),
     chats: store.chats().map(c => ({ ...view(c), open: engine.unanswered(c.id), queued: store.waiting(c.id).length > 0, last: { text: c.last_text, type: c.last_type, who: c.last_who, ts: c.last_ts } })),
     practice: view(store.chat('practice')) ?? null, busy: [...engine.busy], now

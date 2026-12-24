@@ -48,7 +48,7 @@ test('several properties share the number of photos, and a small phone gets a sm
 
 test('the photos follow the question even when the AI forgets them, and details bring them once', async t => {
   const x = await setup(t, { homes: true, settings: { photos: 2 }, answer: () => ({ reply: 'NQ-104 is a corner house with 5 bedrooms. Would you like to visit?', refs: ['NQ-104'], photos: [] }) }); give(x.properties, 'NQ-104', 2);
-  x.kapso.customer(A, 'is NQ-104 available?'); await until(() => x.kapso.sent.length === 1); await until(() => !x.store.waiting(A).length); assert.equal(x.kapso.uploads.length, 0, 'not asked for, not sent');
+  x.kapso.customer(A, 'is NQ-104 available?'); await until(() => x.kapso.sent.length === 1); await until(() => !x.store.waiting(A).length); await until(() => x.kapso.uploads.length === 2); assert.equal(x.kapso.sent.length, 1, 'made ready, but not asked for, so not sent');
   x.kapso.customer(A, 'give me more details of it'); await until(() => x.kapso.sent.length === 4); await until(() => !x.store.waiting(A).length);
   x.kapso.customer(A, 'any more details?'); await until(() => x.kapso.sent.length === 5); await wait(200); assert.equal(x.kapso.sent.length, 5);
   x.kapso.customer(A, 'تصاویر دوبارہ بھیج دیں'); await until(() => x.kapso.sent.length === 8);

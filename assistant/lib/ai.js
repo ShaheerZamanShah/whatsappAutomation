@@ -184,6 +184,7 @@ ${notes.length ? notes.join('\n') + '\n' : ''}It is now ${when(now, { weekday: '
 
 // wait: how long the service asked us to hold off before trying again, in milliseconds
 // more: until (leave this model alone until then), opens (when its limit really opens), limit (the key is fine, only the limit is reached), key (nothing works with this key)
+export class Stopped extends Error {}          // the customer wrote more, so this answer is no longer needed
 export class AIError extends Error { constructor(message, retry = false, wait = 0, more = {}) { super(message); Object.assign(this, { retry, wait }, more); } }
 
 const explain = e => {
@@ -224,7 +225,7 @@ function explainGemini(status, error) {
   if (status === 402 || status === 403) return bad('Google refused the Gemini key: ' + text);
   if (status === 429) {
     const day = /per ?day|daily|limit: 0\b|"quotaValue":"0"/i.test(all), wait = day ? googleDay() - Date.now() : Math.min(Math.max(duration(all.match(/"retryDelay":"([\dhms.]+)"/)?.[1]) || 60e3, 5e3), 5 * 60e3), opens = Date.now() + wait;
-    return new AIError(day ? `Gemini’s free limit for today is used up. It opens again in ${nice(wait)}.` : 'Gemini’s free limit for this minute was reached.', !day, day ? 0 : wait + 500, { limit: true, opens, until: Math.min(opens, Date.now() + 30 * 60e3) });
+    return new AIError(day ? `Gemini’s free limit for today is used up. It opens again in ${nice(wait)}.` : 'Gemini’s free limit for this minute was reached.', !day, day ? 0 : wait + 500, { limit: true, opens, until: opens });
   }
   if (status === 404) return new AIError('Google no longer offers this Gemini model.', false, 0, { until: Date.now() + 3600e3 });
   if (status >= 500 || status === 408) return new AIError('Gemini is busy right now.', true);
@@ -235,9 +236,9 @@ const ordered = s => s?.properties ? { ...s, properties: Object.fromEntries(Obje
 
 export class AI {
   constructor({ keys = {}, signedIn = false, claudeBase, groqBase, geminiBase } = {}) {
-    this.keys = keys; this.signedIn = signedIn; this.rests = {}; this.held = {}; this.broken = {};
+    this.keys = keys; this.signedIn = signedIn; this.rests = {}; this.held = {}; this.broken = {}; this.slow = 6000;
     this.groqBase = groqBase || 'https://api.groq.com/openai/v1'; this.geminiBase = geminiBase || 'https://generativelanguage.googleapis.com/v1beta';
-    this.claude = new Anthropic({ ...(keys.claude && { apiKey: keys.claude }), ...(claudeBase && { baseURL: claudeBase }), maxRetries: 3, timeout: 60000 });
+    this.claude = new Anthropic({ ...(keys.claude && { apiKey: keys.claude }), ...(claudeBase && { baseURL: claudeBase }), maxRetries: 1, timeout: 45000 });
   }
 
   // What was known about the other keys stays known when one key changes.
@@ -256,28 +257,48 @@ export class AI {
     return Object.keys(MAKERS).filter(p => this.has(p)).flatMap(p => models[p].map(model => ({ p, model })));
   }
 
-  // Goes down the line until one gives a good answer.
-  async ask(settings, job, run) {
-    const line = this.line(settings, job), failed = [], out = new Set(), many = new Set(line.map(x => x.p)).size > 1; if (!line.length) throw new AIError('No AI key yet. Add one under Connections.');
-    for (const [i, { p, model }] of line.entries()) {
-      const rest = this.rests[model], next = line.slice(i + 1).some(x => x.p !== p);
-      if (rest?.until > Date.now()) { failed.push({ p, e: rest }); continue; }
-      if (out.has(p)) continue;
-      try {
-        const r = await run(p, model);
-        if (r.refused && next) { out.add(p); continue; }                                   // another AI may see no problem in it
-        if (job !== 'see' && !r.refused) try { JSON.parse(r.text); } catch { throw new AIError('The AI’s answer was cut off.', true); }
-        delete this.rests[model]; delete this.broken[p]; return r;
-      } catch (e) {
+  // Goes down the line until one gives a good answer. When one takes long, the next company starts on the same question and the first good answer counts.
+  async ask(settings, job, run, signal) {
+    const line = this.line(settings, job), many = new Set(line.map(x => x.p)).size > 1, failed = [], running = new Map(); let at; if (!line.length) throw new AIError('No AI key yet. Add one under Connections.');
+    let left = line.filter(x => { const rest = this.rests[x.model]; if (!(rest?.until > Date.now())) return true; failed.push({ ...x, e: rest }); });
+    const start = x => {
+      const stop = new AbortController(); left = left.filter(y => y !== x); at = Date.now();
+      const done = run(x.p, x.model, stop.signal).then(r => { if (job !== 'see' && !r.refused) try { JSON.parse(r.text); } catch { throw new AIError('The AI’s answer was cut off.', true); } return { x, r }; }).catch(e => ({ x, e }));
+      running.set(x, { stop, done });
+    };
+    const elsewhere = () => left.find(y => ![...running.keys()].some(z => z.p === y.p)) ?? left[0];         // a company that isn't already busy with this question
+    const gone = signal && new Promise(r => signal.addEventListener('abort', () => r({ gone: true }), { once: true }));
+    try {
+      while (left.length || running.size) {
+        if (signal?.aborted) throw new Stopped();
+        if (!running.size) start(left[0]);
+        const other = !job && running.size < 3 && elsewhere(); let timer;
+        const got = await Promise.race([...[...running.values()].map(v => v.done), ...(gone ? [gone] : []), ...(other ? [new Promise(r => { timer = setTimeout(r, Math.max(0, this.slow - (Date.now() - at)), { slow: true }); })] : [])]); clearTimeout(timer);
+        if (got.gone) throw new Stopped();
+        if (got.slow) { start(other); continue; }
+        const { x, r, e } = got, { p, model } = x; running.delete(x);
+        const others = () => running.size > 0 || left.some(y => y.p !== p), leave = () => { left = left.filter(y => y.p !== p); };
+        if (r?.refused && others()) { leave(); continue; }                                                  // another AI may see no problem in it
+        if (r) {
+          delete this.rests[model]; delete this.broken[p];
+          // Whoever was busy or slow just now is left alone for a minute, so the next customers don't wait for it too.
+          const rest = (y, e, all) => { e.until = Date.now() + 60e3; for (const z of all ? line : [y]) if (z.p === y.p && z.model !== model && !(this.rests[z.model]?.until > e.until)) this.rests[z.model] = e; };
+          for (const f of failed) if (f.e.retry && !f.e.until) rest(f, f.e, f.e.down);
+          for (const y of running.keys()) if (line.indexOf(y) < line.indexOf(x)) rest(y, new AIError(`${MAKERS[y.p]} is slow right now.`, true), y.p !== p);
+          return { ...r, model };
+        }
         if (!(e instanceof AIError)) throw e;
-        // A few seconds are worth waiting for, once. After that the next company answers.
-        if (e.limit && e.wait && !e.until) { if (!next || Date.now() - (this.held[p] ?? 0) > 60e3) { this.held[p] = Date.now(); throw e; } e.until = Date.now() + e.wait; }
-        failed.push({ p, e });
-        if (e.key) { out.add(p); this.broken[p] = e.message; }
-        if (e.key && many || e.slow && next) { out.add(p); e.until = Date.now() + (e.key ? 10 * 60e3 : 60e3); for (const x of line) if (x.p === p) this.rests[x.model] = e; }      // the others answer, and this one is tried again later
+        if (e.limit && e.wait && !e.until) {                       // a few seconds are worth waiting for, once. After that the next one answers.
+          if (!running.size && (!left.length || e.wait <= 5500 && Date.now() - (this.held[p] ?? 0) > 60e3)) { this.held[p] = Date.now(); throw e; }
+          e.until = Date.now() + e.wait;
+        }
+        failed.push({ p, model, e });
+        if (e.key) { leave(); this.broken[p] = e.message; if (many) { e.until = Date.now() + 10 * 60e3; for (const y of line) if (y.p === p) this.rests[y.model] = e; } }        // the others answer, and this one is tried again later
         else if (e.until) this.rests[model] = e;
+        else if (e.down && others()) leave();                                                               // no connection to this company, so its other models won't answer either
+        if (running.size && left.length) start(elsewhere());                       // the one still running is the slow one, so don't wait for it alone
       }
-    }
+    } finally { for (const v of running.values()) v.stop.abort(); }
     // Nobody could answer. Of each company, say what opens first. When that is within a minute or so, it is worth waiting for.
     const opens = e => e.until || Infinity, best = Object.keys(MAKERS).flatMap(p => failed.filter(f => f.p === p).map(f => f.e).sort((a, b) => opens(a) - opens(b)).slice(0, 1)), soon = Math.min(...best.map(opens)) - Date.now(), busy = failed.some(({ e }) => e.retry && !e.until);
     if (best.length === 1 && !best[0].until) throw best[0];
@@ -301,47 +322,47 @@ export class AI {
   async check(p, settings) {
     const form = { type: 'object', additionalProperties: false, properties: { answer: { type: 'string', description: 'The word OK' } }, required: ['answer'] }; let last;
     for (const x of this.line(settings).filter(x => x.p === p))
-      try { await this.one(p, x.model, { system: 'You check a connection.', user: 'Reply with OK.', form, max: 300, effort: 'low' }); return; } catch (e) { if (e.limit) return; last = e; if (e.key || e.slow) break; }
+      try { await this.one(p, x.model, { system: 'You check a connection.', user: 'Reply with OK.', form, max: 300, effort: 'low' }); return; } catch (e) { if (e.limit) return; last = e; if (e.key || e.down) break; }
     throw last;
   }
 
-  async post(name, url, headers, body, ms) {
+  async post(name, url, headers, body, ms, signal) {
     try {
-      const res = await fetch(url, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(ms) }), t = await res.text(); let data = {};
+      const res = await fetch(url, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: signal ? AbortSignal.any([AbortSignal.timeout(ms), signal]) : AbortSignal.timeout(ms) }), t = await res.text(); let data = {};
       try { data = t ? JSON.parse(t) : {}; } catch { /* the status says enough */ }
       return { res, data: Array.isArray(data) ? data[0] ?? {} : data };
-    } catch (e) { throw new AIError(e?.name === 'TimeoutError' ? `${name} took too long to answer.` : `No connection to ${name}. Check the internet connection.`, true, 0, { slow: e?.name === 'TimeoutError' }); }
+    } catch (e) { throw new AIError(e?.name === 'TimeoutError' ? `${name} took too long to answer.` : `No connection to ${name}. Check the internet connection.`, true, 0, { down: true }); }
   }
 
-  async gemini(model, { system, parts, form, max = 2500, effort }) {
+  async gemini(model, { system, parts, form, max = 2500, effort, signal }) {
     const { res, data } = await this.post('Gemini', `${this.geminiBase}/models/${model}:generateContent`, { 'x-goog-api-key': this.keys.gemini }, {
       ...(system && { systemInstruction: { parts: [{ text: system }] } }), contents: [{ role: 'user', parts }],
       // what it thinks counts as output too, so there is plenty of room
       generationConfig: { maxOutputTokens: Math.max(8192, max * 3), thinkingConfig: { thinkingLevel: !effort && model.includes('lite') ? 'MEDIUM' : 'LOW' }, ...(form && { responseMimeType: 'application/json', responseJsonSchema: ordered(form) }) }
-    }, max > 3000 ? 90e3 : 30e3);
+    }, max > 3000 ? 90e3 : 30e3, signal);
     if (!res.ok) throw explainGemini(res.status, data.error);
     const c = data.candidates?.[0], why = c?.finishReason;
     return { text: (c?.content?.parts ?? []).filter(x => !x.thought).map(x => x.text ?? '').join('').trim(), cut: why === 'MAX_TOKENS', refused: !!data.promptFeedback?.blockReason || ['SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'RECITATION'].includes(why), cost: 0 };
   }
   askGemini(model, { user, ...q }) { return this.gemini(model, { ...q, parts: [{ text: user }] }); }
 
-  async groq(body) {
-    const { res, data } = await this.post('Groq', this.groqBase + '/chat/completions', { Authorization: 'Bearer ' + this.keys.groq }, { include_reasoning: false, ...body }, 60e3);
+  async groq(body, signal) {
+    const { res, data } = await this.post('Groq', this.groqBase + '/chat/completions', { Authorization: 'Bearer ' + this.keys.groq }, { include_reasoning: false, ...body }, 60e3, signal);
     if (!res.ok) throw explainGroq(res.status, data.error?.message ?? '', res.headers);
     return data.choices?.[0] ?? {};
   }
 
-  async askGroq(model, { system, user, form, max = 2500, effort = 'medium' }) {
+  async askGroq(model, { system, user, form, max = 2500, effort = 'medium', signal }) {
     const ask = max => this.groq({
       model, max_completion_tokens: max, reasoning_effort: effort,
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
       response_format: { type: 'json_schema', json_schema: { name: 'whatsapp_reply', strict: true, schema: form } }
-    });
+    }, signal);
     let r; try { r = await ask(max); } catch (e) { if (!e.form) throw e; r = await ask(max + 1500); }       // usually cut off: Groq counts the room we ask for, so the first try asks for little
     return { text: r.message?.content ?? '', refused: !!r.message?.refusal, cost: 0 };
   }
 
-  async askClaude(model, { system, user, form, max = 6000, effort }) {
+  async askClaude(model, { system, user, form, max = 6000, effort, signal }) {
     const m = MODELS[model], p = m.price;
     let r;
     try {
@@ -350,7 +371,7 @@ export class AI {
         system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
         messages: [{ role: 'user', content: user }],
         output_config: { effort: effort ?? m.effort, format: { type: 'json_schema', schema: form } }
-      });
+      }, { signal });
     } catch (e) { throw explain(e); }
     const u = r.usage ?? {};
     return {
@@ -381,13 +402,14 @@ export class AI {
     });
   }
 
-  async reply({ settings, knowledge, properties = [], messages, waiting, name, now, passed, handed, patient = f => f() }) {
+  async reply({ settings, knowledge, properties = [], messages, waiting, name, now, passed, handed, signal, patient = f => f() }) {
     messages = tidy(messages).slice(-40);
     const free = this.has('groq'), recent = free ? messages.slice(-24) : messages;     // whoever answers gets the same, and a shorter history keeps within Groq's free limit
     const words = waiting.map(m => m.text ?? '').join(' '), about = facts(knowledge, words, free ? 7000 : 60000), system = systemPrompt({ settings, knowledge: about.pages });
     const build = lookUp => { const found = properties.length ? pick(properties, { messages, waiting, lookUp, settings }) : { text: 'There are no properties on the list yet.', shown: [], all: true }; return { found, user: chatPrompt({ messages: recent, waiting, name, now, properties: found.text + asked(words, found.shown, settings), extra: about.extra, passed, handed, script: settings.language === 'Urdu script' }) }; };
     let cost = 0, at = build('');
-    const once = async (user, form) => { const o = withPhotos(sayUnknown(unpromise(shape(await this.ask(settings, '', (p, model) => this.one(p, model, { system, form, user, max: words.length > 200 || waiting.length > 3 ? 2600 : 1700 })))), { system, user, shown: at.found.shown, all: properties, settings }), { words, messages, all: properties, settings }); cost += o.cost; return o; };
+    const once = async (user, form) => { const r = await this.ask(settings, '', (p, model, stop) => this.one(p, model, { system, form, user, max: words.length > 200 || waiting.length > 3 ? 2600 : 1700, signal: stop }), signal);
+      const o = withPhotos(sayUnknown(unpromise(shape(r)), { system, user, shown: at.found.shown, all: properties, settings }), { words, messages, all: properties, settings }); o.by = r.model; cost += o.cost; return o; };
     const pics = settings.photos > 0, plain = schema(settings.collect, false, pics), wide = at.found.all || at.found.need ? plain : schema(settings.collect, true, pics);     // a second search only when the first one had nothing to go on
     let first = await once(at.user, wide);
     if (first.lookUp) { const more = build(first.lookUp); if (more.found.shown.some(p => !at.found.shown.includes(p))) { at = more; first = await patient(() => once(at.user, plain)); } }

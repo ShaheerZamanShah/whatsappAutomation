@@ -155,6 +155,8 @@ export class Store {
   wasSent(id) { return !!this.q('SELECT 1 FROM sent WHERE id = ?').get(id); }
   sentSince(ts) { return this.q('SELECT COUNT(*) AS n FROM sent WHERE ts >= ?').get(ts).n; }
   spend(month, add = 0) { const v = this.get('spend ' + month, 0) + add; if (add) this.set('spend ' + month, v); return v; }
+  // How long people usually wait for a reply: the middle one of the last 20, in milliseconds.
+  usual() { const a = this.q("SELECT meta FROM messages WHERE who = 'assistant' AND meta LIKE '%\"took\":%' ORDER BY ts DESC LIMIT 20").all().map(m => JSON.parse(m.meta).took).filter(t => t > 0 && t < 10 * 60e3).sort((a, b) => a - b); return a.length ? a[a.length >> 1] : 0; }
   lastFrom(chat, who) { return this.q('SELECT MAX(ts) AS ts FROM messages WHERE chat = ? AND who = ?').get(chat, who).ts ?? 0; }
   repliesSince(chat, ts) { return this.q("SELECT COUNT(*) AS n FROM messages WHERE chat = ? AND who = 'assistant' AND type != 'image' AND ts >= ?").get(chat, ts).n; }
   photosSent(chat) { return this.q("SELECT meta FROM messages WHERE chat = ? AND who = 'assistant' AND type = 'image' AND meta IS NOT NULL").all(chat).map(m => JSON.parse(m.meta)); }

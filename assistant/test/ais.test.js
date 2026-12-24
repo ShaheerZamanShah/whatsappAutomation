@@ -35,9 +35,31 @@ test('a full minute at Gemini does not keep the customer waiting', async t => {
   assert.equal(await ask(x, A, 1), 'From Groq.'); assert.ok(!sleeps.some(ms => ms > 20000)); const left = x.engine.ai.rests[G[0]].until - Date.now(); assert.ok(left > 15000 && left < 23000, String(left));
 });
 
-test('Groq’s short waits are waited for once, then Claude answers', async t => {
-  const x = await setup(t, { ai: ['groq', 'claude'], answer: { groq: () => ({ status: 429, after: 8, message: 'Rate limit reached on tokens per minute (TPM). Please try again in 8s.' }), claude: says('From Claude.') } });
-  assert.equal(await ask(x, A, 1), 'From Claude.'); assert.deepEqual(models(x.groq), [Q[0], ...Q]); assert.equal(x.claude.calls.length, 1); await wait(200); assert.equal(x.kapso.sent.length, 1);
+test('Groq asks for a moment: up to five seconds is waited for once, anything longer goes straight to the next one', async t => {
+  const full = s => () => ({ status: 429, after: s, message: `Rate limit reached on tokens per minute (TPM). Please try again in ${s}s.` }), x = await setup(t, { ai: ['groq', 'claude'], answer: { groq: full(3), claude: says('From Claude.') } }), sleeps = [], sleep = x.engine.sleep; x.engine.sleep = function (ms) { sleeps.push(ms); return sleep.call(this, ms); };
+  assert.equal(await ask(x, A, 1), 'From Claude.'); assert.deepEqual(models(x.groq), [Q[0], ...Q]); assert.ok(sleeps.includes(3500)); assert.equal(x.claude.calls.length, 1);
+  const y = await setup(t, { ai: ['groq', 'claude'], answer: { groq: full(8), claude: says('From Claude.') } }); assert.equal(await ask(y, A, 1), 'From Claude.'); assert.deepEqual(models(y.groq), Q); await wait(200); assert.equal(y.kapso.sent.length, 1);
+});
+
+test('an AI that takes too long: the next company answers, and is asked first for the next minute', async t => {
+  const x = await setup(t, { ai: ALL, answer: { gemini: () => new Promise(() => {}), groq: says('From Groq.') } }); x.engine.ai.slow = 150;
+  assert.equal(await ask(x, A, 1), 'From Groq.'); assert.equal(x.gemini.calls.length, 1); assert.equal(await ask(x, B, 2), 'From Groq.'); assert.equal(x.gemini.calls.length, 1); const [g] = x.engine.ai.status(x.store.settings); assert.equal(g.state, 'rest'); assert.match(g.text, /slow right now/);
+  for (const e of Object.values(x.engine.ai.rests)) e.until = 0; x.gemini.answer = says('From Gemini.'); assert.equal(await ask(x, C, 3), 'From Gemini.'); assert.equal(x.claude.calls.length, 0);
+});
+
+test('a little slow is fine: the first good answer counts, and only one reply goes out', async t => {
+  const x = await setup(t, { ai: ALL, answer: { gemini: async () => { await wait(600); return { reply: 'From Gemini.' }; }, groq: async () => { await wait(900); return { reply: 'From Groq.' }; } } }); x.engine.ai.slow = 400;
+  assert.equal(await ask(x, A, 1), 'From Gemini.'); assert.equal(x.groq.calls.length, 1); await wait(900); assert.equal(x.kapso.sent.length, 1); assert.deepEqual(states(x), ['now', 'next', 'next']);
+});
+
+test('two slow ones in a row: the third answers', async t => {
+  const x = await setup(t, { ai: ALL, answer: { gemini: () => new Promise(() => {}), groq: () => new Promise(() => {}), claude: says('From Claude.') } }); x.engine.ai.slow = 100;
+  assert.equal(await ask(x, A, 1), 'From Claude.'); assert.deepEqual([x.gemini.calls.length, x.groq.calls.length], [1, 1]);
+});
+
+test('a slow one and a full one: nobody waits for the slow one', async t => {
+  const x = await setup(t, { ai: ALL, answer: { gemini: () => new Promise(() => {}), groq: () => day, claude: says('From Claude.') } }); x.engine.ai.slow = 100;
+  assert.equal(await ask(x, A, 1), 'From Claude.'); assert.equal(x.gemini.calls.length, 1);
 });
 
 test('a key that stopped working: the next one answers, and the page says what is wrong', async t => {

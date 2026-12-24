@@ -20,6 +20,7 @@ HOW IT BEHAVES
 - Before she shows properties she finds out which city they are looking in and what kind of property they want. She asks once, and not when it is already clear (Johar Town is in Lahore).
 - Nothing in the area they name? She says so, names the areas close by where you do have something, and asks if they want to see those. Close by means within about 8 km. For an area she doesn't know, she never says that something is close.
 - She offers photos or a visit when she shows properties, and sends the photos when someone asks for them or for details of one property. If a property has no photos, she says the team will send them, and tells you.
+- She starts on a finished question after 1 or 2 seconds, and waits a little longer after a greeting or half a sentence. If they write more while she is thinking, she starts again with everything they said. "Answer quickly" on the Zara page makes these pauses shorter.
 - When you reply to someone yourself, she goes quiet in that chat for 2 hours. Other chats carry on.
 - "Let Zara answer" gives a chat back to her. If the customer's last message has no answer yet, she answers it straight away.
 - When your 2 hours are over and the customer is still waiting, she answers.
@@ -35,7 +36,7 @@ KEEP IN MIND
 - The computer must stay on, awake and online.
 - WhatsApp allows replies for 24 hours after a customer's last message. After that, only you can write, from your phone.
 - Every photo counts as one WhatsApp message. How many go out at a time is on the Zara page, under "What Zara does".
-- Three AIs can answer: Gemini first, then Groq, then Claude. When one has used up its limit or doesn't work, the next one takes over by itself, and she goes back to the first one when it opens again. Add the keys under Zara, Connections. One is enough to start.
+- Three AIs can answer: Gemini first, then Groq, then Claude. When one has used up its limit or doesn't work, the next one takes over by itself, and she goes back to the first one when it opens again. When one is slow, the next one starts on the same question after 6 seconds, and the first good answer is sent. Add the keys under Zara, Connections. One is enough to start.
 - Gemini and Groq are free up to a limit. Gemini's opens again at midnight in California, which is 1 pm in Pakistan in winter and 12 noon in summer. Groq's opens again bit by bit. Claude is paid per reply.
 - Gemini stays free as long as billing is off for the Google project the key belongs to.
 - Open the WhatsApp Business app on your phone at least once every 13 days, or WhatsApp disconnects the number.

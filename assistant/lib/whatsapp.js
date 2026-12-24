@@ -1,7 +1,7 @@
 // The WhatsApp connection. Only this file knows about Kapso, so moving to another provider,
 // or to your own approved Meta app later, means replacing this file and nothing else.
 export class WhatsAppError extends Error {
-  constructor(message, { status = 0, code = '', retry = false } = {}) { super(message); this.status = status; this.code = String(code ?? ''); this.retry = retry; }
+  constructor(message, { status = 0, code = '', retry = false, wait = 0 } = {}) { super(message); this.wait = wait; this.status = status; this.code = String(code ?? ''); this.retry = retry; }
 }
 
 const plain = (status, code, text) => {
@@ -15,7 +15,7 @@ const plain = (status, code, text) => {
 };
 
 export class WhatsApp {
-  constructor({ key, numberId, base = process.env.KAPSO_BASE || 'https://api.kapso.ai' }) { this.key = key; this.numberId = numberId; this.base = base; this.skew = 0; }
+  constructor({ key, numberId, base = process.env.KAPSO_BASE || 'https://api.kapso.ai' }) { this.key = key; this.numberId = numberId; this.base = base; this.skew = 0; this.left = 100; }      // left: how many calls Kapso still allows this minute
 
   async call(method, path, body) {
     let res, data = {}; const form = body instanceof FormData;
@@ -29,10 +29,11 @@ export class WhatsApp {
     } catch (e) { throw new WhatsAppError('No connection to WhatsApp. Check the internet connection.', { retry: true, code: e.name }); }
     const at = Date.parse(res.headers.get('date') ?? '');
     if (at) this.skew = at - Date.now();     // this computer's clock can be wrong; message times come from the server
+    const left = res.headers.get('x-ratelimit-remaining'); if (left) this.left = Number(left);
     if (res.ok) return data;
     const err = data.error, code = err?.code ?? data.code ?? (typeof err === 'string' ? err : '');
     throw new WhatsAppError(plain(res.status, String(code), err?.message ?? data.message ?? (typeof err === 'string' ? err : '')),
-      { status: res.status, code, retry: res.status >= 500 || res.status === 429 });
+      { status: res.status, code, retry: res.status >= 500 || res.status === 429, wait: res.status === 429 ? Math.min(Number(res.headers.get('retry-after')) * 1000 || 0, 60e3) : 0 });
   }
 
   async numbers() {
